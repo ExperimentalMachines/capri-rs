@@ -62,7 +62,6 @@ fn phone_file(test: &str, lines: &[Value]) -> PathBuf {
 
 /// `test_phone_rows` of the Python capri's `tests/test_grade.py`.
 #[test]
-#[ignore = "parse::parse_calls is a stub on this branch; drop this line once the parser is merged"]
 fn phone_rows() {
     let raw = "<think>x</think><tool_call>\n<function=web_search>\n<parameter=query>\nRome\n</parameter>\n</function>\n</tool_call>";
     let path = phone_file(

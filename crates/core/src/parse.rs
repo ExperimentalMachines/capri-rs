@@ -27,17 +27,29 @@
 //! `NaN` or `Infinity` inside the arguments.
 //!
 //! An integer outside `i64`/`u64` is kept exactly by Python and is the nearest `f64` here, in all
-//! three formats, because `serde_json::Value` holds nothing wider.
+//! three formats. Keeping it exact needs `serde_json`'s `arbitrary_precision`, which breaks
+//! `#[serde(flatten)]` in `model.rs`. (Past 4300 digits it is unread in both.)
 //!
-//! Limits that keep the reader off the end of the stack, each read as "not Python" (one unread
-//! call) where CPython would go on: 200 nested unary operators, `**`, `lambda` or `if`/`else`
-//! (CPython stops near its parser stack of 6000 frames); 500 chained binary operators or 500
-//! chained `.a`, `(...)`, `[...]` on one name; JSON nested deeper than 200 (CPython stops at its
-//! recursion limit). Brackets stop at 200 in both.
+//! Where this reader stops before Python does, each read as "not Python" or "not JSON" (one unread
+//! call) where CPython goes on:
 //!
-//! Unicode tables come from crates on a newer Unicode than CPython 3.13 (15.1), so a character
-//! assigned since then can be an identifier, printable or a `\N{...}` name here and not there.
-//! `\0<digits>\0` inside a Gemma 4 body is read with ASCII digits only.
+//! - 200 unary operators, `**`, `lambda` or `if`/`else` inside one another. CPython stops near
+//!   its parser stack of 6000 frames.
+//! - 500 binary operators and trailers (`.a`, `(...)`, `[...]`) under one another on one path of
+//!   the tree: `a + a + ...`, `a.b.b...`, and the same chains grouped by brackets. CPython stops
+//!   at its recursion limit, by raising.
+//! - JSON nested deeper than 200 lists and objects, in all three formats. CPython's `json` stops at
+//!   its recursion limit (about 1000), by raising.
+//!
+//! Brackets stop at 200 in both, and three levels of f-string format spec.
+//!
+//! No reply makes a reader panic, hang or run off the stack: every scan is one pass, and with
+//! less than 16 MB of stack left the pass runs on a stack of its own (`STACK`).
+//!
+//! `\N{name}` takes exactly the names of CPython 3.13, which are those of Unicode 15.1. The other
+//! Unicode tables come from crates on a newer Unicode, so a character assigned since 15.1 can be
+//! an identifier or printable here and not there. `\0<digits>\0` inside a Gemma 4 body is read
+//! with ASCII digits only.
 use crate::model::Call;
 use indexmap::IndexMap;
 use serde_json::{Map, Number, Value};
@@ -60,18 +72,28 @@ pub fn started(text: &str) -> bool {
     CALL_OPENERS.iter().any(|o| text.contains(o))
 }
 
+/// The stack the readers are sure of. They recurse on nesting, which the limits in the module's
+/// notes bound: the deepest replies they accept overflow 2 MB and fit in 4 MB in an unoptimised
+/// build (`tests/parse.rs` runs them on a 2 MB thread).
+const STACK: usize = 16 << 20;
+
 /// The one pass both answers come from: the calls, and how many were started and not read.
+/// On a thread with less than `STACK` left, the pass runs on a stack of its own.
 fn read(text: &str) -> (Vec<Call>, usize) {
-    let mut calls = Vec::new();
-    let mut bad = 0;
-    for reader in [pythonic, tagged, gemma4] {
-        reader(text, &mut calls, &mut bad);
-    }
-    (calls, bad)
+    stacker::maybe_grow(STACK, STACK, || {
+        let mut calls = Vec::new();
+        let mut bad = 0;
+        for reader in [pythonic, tagged, gemma4] {
+            reader(text, &mut calls, &mut bad);
+        }
+        (calls, bad)
+    })
 }
 
-/// `re.findall(open + "(.*?)" + close, text, re.S)`, and how many `open` never closed.
-fn blocks<'a>(text: &'a str, open: &str, close: &str) -> (Vec<&'a str>, usize) {
+/// The body of every `open ... close` in `text`, as `re.findall(open + "(.*?)" + close, text, re.S)`
+/// gives them. Each `open` that never closed is added to `bad` here, so a reader of a new format
+/// cannot leave that count out.
+fn blocks<'a>(text: &'a str, open: &str, close: &str, bad: &mut usize) -> Vec<&'a str> {
     let mut bodies = Vec::new();
     let mut at = 0;
     while let Some(i) = text[at..].find(open) {
@@ -80,9 +102,9 @@ fn blocks<'a>(text: &'a str, open: &str, close: &str) -> (Vec<&'a str>, usize) {
         bodies.push(&text[start..start + len]);
         at = start + len + close.len();
     }
-    let opened = text.matches(open).count();
-    let closed = bodies.len();
-    (bodies, opened - closed)
+    // `text.count(open) - len(blocks)`: a body starts at an `open` and holds any later ones.
+    *bad += text.matches(open).count() - bodies.len();
+    bodies
 }
 
 /// `str.isspace()`, which is also `\s` in a Python `str` pattern. Wider than `char::is_whitespace`
@@ -109,9 +131,7 @@ fn py_word(c: char) -> bool {
 }
 
 fn pythonic(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
-    let (bodies, never_closed) = blocks(text, "<|tool_call_start|>", "<|tool_call_end|>");
-    *bad += never_closed;
-    for body in bodies {
+    for body in blocks(text, "<|tool_call_start|>", "<|tool_call_end|>", bad) {
         let Ok(tree) = py::parse(py_strip(body)) else {
             *bad += 1;
             continue;
@@ -133,9 +153,7 @@ fn pythonic(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
 }
 
 fn tagged(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
-    let (bodies, never_closed) = blocks(text, "<tool_call>", "</tool_call>");
-    *bad += never_closed;
-    for body in bodies {
+    for body in blocks(text, "<tool_call>", "</tool_call>", bad) {
         match tagged_call(py_strip(body)) {
             Some(call) => calls.push(call),
             None => *bad += 1,
@@ -170,30 +188,33 @@ fn tagged_call(body: &str) -> Option<Call> {
     Some(Call { name: name.clone(), arguments: json::object(arguments)? })
 }
 
-/// The name after `tag` when the text there reads `tag([^>\s]+)\s*>`, and where the `>` ends.
-fn tag_name<'a>(text: &'a str, tag: &str) -> Option<(&'a str, usize)> {
-    let rest = text.strip_prefix(tag)?;
-    let name_len = rest.find(|c: char| c == '>' || py_space(c)).unwrap_or(rest.len());
-    let after = rest[name_len..].trim_start_matches(py_space);
-    (name_len > 0 && after.starts_with('>')).then(|| (&rest[..name_len], text.len() - after.len() + 1))
+/// The first place at or after `from` where `text` reads `tag([^>\s]+)\s*>`: the name, and where
+/// the `>` ends.
+///
+/// One pass over `text`, where the pattern tries every `tag` afresh: a `tag` whose name runs to a
+/// space with no `>` after it rules out each `tag` inside that name, which would stop at the same space.
+fn tag<'a>(text: &'a str, mut from: usize, tag: &str) -> Option<(&'a str, usize)> {
+    loop {
+        let name = from + text[from..].find(tag)? + tag.len();
+        let name_end = name + text[name..].find(|c: char| c == '>' || py_space(c))?;
+        let after = text[name_end..].trim_start_matches(py_space);
+        if name_end > name && after.starts_with('>') {
+            return Some((&text[name..name_end], text.len() - after.len() + 1));
+        }
+        from = name_end;
+    }
 }
 
 /// `re.search(r"<function=([^>\s]+)\s*>", body).group(1)`.
 fn function_name(body: &str) -> Option<&str> {
-    body.match_indices("<function=").find_map(|(i, _)| tag_name(&body[i..], "<function=")).map(|(name, _)| name)
+    tag(body, 0, "<function=").map(|(name, _)| name)
 }
 
 /// `re.findall(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", body, re.S)`.
 fn parameters(body: &str) -> Vec<(&str, &str)> {
     let mut found = Vec::new();
     let mut at = 0;
-    while let Some(i) = body[at..].find("<parameter=") {
-        let start = at + i;
-        let Some((name, head)) = tag_name(&body[start..], "<parameter=") else {
-            at = start + 1;
-            continue;
-        };
-        let value = start + head;
+    while let Some((name, value)) = tag(body, at, "<parameter=") {
         let Some(len) = body[value..].find("</parameter>") else { break };
         found.push((name, &body[value..value + len]));
         at = value + len + "</parameter>".len();
@@ -219,9 +240,7 @@ fn xml_value(raw: &str) -> Option<Value> {
 
 fn gemma4(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
     // One call per <|tool_call>...<tool_call|>, so the greedy body stops at its own end.
-    let (chunks, never_closed) = blocks(text, "<|tool_call>", "<tool_call|>");
-    *bad += never_closed;
-    for chunk in chunks {
+    for chunk in blocks(text, "<|tool_call>", "<tool_call|>", bad) {
         match gemma4_call(chunk) {
             Some(call) => calls.push(call),
             None => *bad += 1,
@@ -578,7 +597,8 @@ mod json {
 /// Python 3.13 expressions: what `ast.parse(text, mode="eval")` accepts, what `ast.unparse` prints
 /// for a call's name and what `ast.literal_eval` makes of its values.
 mod py {
-    use super::{int_number, Call, Map, Number, Value};
+    use super::{int_number, Call, IndexMap, Map, Number, Value};
+    use indexmap::map::Entry;
     use unicode_general_category::{get_general_category, GeneralCategory as G};
     use unicode_normalization::UnicodeNormalization;
 
@@ -590,7 +610,8 @@ mod py {
     const MAX_BRACKETS: usize = 200;
     /// Nested unary operators, `**`, `lambda` and `else` branches. See the module's notes.
     const MAX_NESTING: usize = 200;
-    /// Chained binary operators, and chained trailers on one primary.
+    /// Binary operators and trailers (`.a`, `(...)`, `[...]`) under one another on one path of the
+    /// tree, however the brackets group them: `a + a + ...`, `a.b.b...`, `((a + a) + a) + ...`.
     const MAX_CHAIN: usize = 500;
     /// `sys.get_int_max_str_digits()`.
     const MAX_INT_DIGITS: usize = 4300;
@@ -720,11 +741,11 @@ mod py {
             return Err(Bad);
         }
         // The tokenizer reads universal newlines and a last line that ends.
-        let mut src: Vec<char> = text.replace("\r\n", "\n").replace('\r', "\n").chars().collect();
+        let mut src: Vec<char> = if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n").chars().collect() } else { text.chars().collect() };
         if src.last() != Some(&'\n') {
             src.push('\n');
         }
-        let mut p = Parser { src, pos: 0, tok_start: 0, brackets: Vec::new(), fields: Vec::new(), line_start: true, line_has_token: false, peeked: None, consumed: 0, nesting: 0 };
+        let mut p = Parser { src, pos: 0, tok_start: 0, brackets: Vec::new(), fields: Vec::new(), line_start: true, line_has_token: false, peeked: None, consumed: 0, nesting: 0, links: 0 };
         let tree = p.expressions(false)?;
         p.eat("NEWLINE")?;
         p.expect("EOF")?;
@@ -747,6 +768,15 @@ mod py {
         /// Tokens taken so far, to tell a bare `name` from `(name)`.
         consumed: usize,
         nesting: usize,
+        /// The most links (binary operators and `.a`, `(...)`, `[...]` trailers) under one another
+        /// in any expression finished since a chain last set this to zero. A chain adds its own
+        /// links to what its operands hold, so the tree is never deeper than `MAX_CHAIN` links.
+        links: usize,
+    }
+
+    /// One more link on a path of chained operators and trailers that already has `below`.
+    fn link(below: usize) -> R<usize> {
+        if below < MAX_CHAIN { Ok(below + 1) } else { Err(Bad) }
     }
 
     fn can_start_expression(op: &str, starred: bool) -> bool {
@@ -815,10 +845,95 @@ mod py {
         out
     }
 
-    /// `\N{name}`. CPython takes names and aliases in any case, not named sequences.
+    /// `\N{name}`, with exactly the names CPython 3.13 (Unicode 15.1) takes: a character's name or
+    /// one of its aliases, spelled out in full in any case; never a named sequence. The two
+    /// computed families are stricter still, as in CPython: `HANGUL SYLLABLE ...` and
+    /// `CJK UNIFIED IDEOGRAPH-...` in capitals only, the ideograph as four or five hex digits.
+    ///
+    /// `unicode_names2` is asked only about a name made of capitals, digits, spaces and hyphens
+    /// that starts with a letter (every Unicode name is), and its answer stands only when that
+    /// character's name is the one asked for, letter for letter.
     fn named_char(name: &str) -> Option<char> {
-        unicode_names2::character(name)
+        const IDEOGRAPH: &str = "CJK UNIFIED IDEOGRAPH-";
+        if let Some(hex) = name.strip_prefix(IDEOGRAPH) {
+            let exact = matches!(hex.len(), 4 | 5) && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'));
+            let c = char::from_u32(u32::from_str_radix(hex, 16).ok().filter(|_| exact)?)?;
+            let canonical = format!("{IDEOGRAPH}{:X}", c as u32);
+            return (unicode_names2::name(c)?.to_string() == canonical).then_some(c);
+        }
+        let upper = name.to_ascii_uppercase();
+        if let Some(c) = alias(&upper) {
+            return Some(c);
+        }
+        // CPython compares these two prefixes as written, and the hex digits too.
+        let asked = if upper.starts_with("HANGUL SYLLABLE ") || upper.starts_with(IDEOGRAPH) { name } else { &upper };
+        let well_formed = asked.starts_with(|c: char| c.is_ascii_uppercase()) && asked.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b' ' | b'-'));
+        let c = unicode_names2::character(asked).filter(|_| well_formed)?;
+        (unicode_names2::name(c)?.to_string() == asked).then_some(c)
     }
+
+    /// The character an alias of Unicode 15.1's `NameAliases.txt` names, `upper` being in capitals.
+    fn alias(upper: &str) -> Option<char> {
+        // VS1..VS256, the variation selectors, are 256 of the aliases.
+        if let Some(digits) = upper.strip_prefix("VS") {
+            let canonical = !digits.starts_with('0') && digits.len() <= 3 && digits.bytes().all(|b| b.is_ascii_digit());
+            return match digits.parse::<u32>().ok().filter(|_| canonical)? {
+                n @ 1..=16 => char::from_u32(0xfe00 + n - 1),
+                n @ 17..=256 => char::from_u32(0xe0100 + n - 17),
+                _ => None,
+            };
+        }
+        let at = ALIASES.binary_search_by(|(name, _)| name.cmp(&upper)).ok()?;
+        char::from_u32(ALIASES[at].1)
+    }
+
+    /// `NameAliases.txt` of Unicode 15.1 without `VS1`..`VS256`, in byte order.
+    #[rustfmt::skip]
+    const ALIASES: &[(&str, u32)] = &[
+        ("ACK", 0x6), ("ACKNOWLEDGE", 0x6), ("ALERT", 0x7), ("ALM", 0x61C), ("APC", 0x9F), ("APPLICATION PROGRAM COMMAND", 0x9F),
+        ("ARABIC SMALL HIGH LIGATURE ALEF WITH YEH BARREE", 0x616), ("BACKSPACE", 0x8), ("BEL", 0x7), ("BOM", 0xFEFF), ("BPH", 0x82),
+        ("BREAK PERMITTED HERE", 0x82), ("BS", 0x8), ("BYTE ORDER MARK", 0xFEFF), ("BYZANTINE MUSICAL SYMBOL FTHORA SKLIRON CHROMA VASIS", 0x1D0C5),
+        ("CAN", 0x18), ("CANCEL", 0x18), ("CANCEL CHARACTER", 0x94), ("CARRIAGE RETURN", 0xD), ("CCH", 0x94), ("CGJ", 0x34F),
+        ("CHARACTER TABULATION", 0x9), ("CHARACTER TABULATION SET", 0x88), ("CHARACTER TABULATION WITH JUSTIFICATION", 0x89),
+        ("CONTROL SEQUENCE INTRODUCER", 0x9B), ("CR", 0xD), ("CSI", 0x9B), ("CUNEIFORM SIGN NU11 OVER NU11 BUR OVER BUR", 0x122D5),
+        ("CUNEIFORM SIGN NU11 TENU", 0x122D4), ("DATA LINK ESCAPE", 0x10), ("DC1", 0x11), ("DC2", 0x12), ("DC3", 0x13), ("DC4", 0x14), ("DCS", 0x90),
+        ("DEL", 0x7F), ("DELETE", 0x7F), ("DEVICE CONTROL FOUR", 0x14), ("DEVICE CONTROL ONE", 0x11), ("DEVICE CONTROL STRING", 0x90),
+        ("DEVICE CONTROL THREE", 0x13), ("DEVICE CONTROL TWO", 0x12), ("DLE", 0x10), ("EM", 0x19), ("END OF GUARDED AREA", 0x97),
+        ("END OF LINE", 0xA), ("END OF MEDIUM", 0x19), ("END OF PROTECTED AREA", 0x97), ("END OF SELECTED AREA", 0x87), ("END OF TEXT", 0x3),
+        ("END OF TRANSMISSION", 0x4), ("END OF TRANSMISSION BLOCK", 0x17), ("ENQ", 0x5), ("ENQUIRY", 0x5), ("EOL", 0xA), ("EOM", 0x19), ("EOT", 0x4),
+        ("EPA", 0x97), ("ESA", 0x87), ("ESC", 0x1B), ("ESCAPE", 0x1B), ("ETB", 0x17), ("ETX", 0x3), ("FF", 0xC), ("FILE SEPARATOR", 0x1C),
+        ("FORM FEED", 0xC), ("FS", 0x1C), ("FSI", 0x2068), ("FVS1", 0x180B), ("FVS2", 0x180C), ("FVS3", 0x180D), ("FVS4", 0x180F),
+        ("GROUP SEPARATOR", 0x1D), ("GS", 0x1D), ("HANGUL JONGSEONG SSANGYESIEUNG", 0x11EE), ("HANGUL JONGSEONG YESIEUNG-KHIEUKH", 0x11EF),
+        ("HANGUL JONGSEONG YESIEUNG-KIYEOK", 0x11EC), ("HANGUL JONGSEONG YESIEUNG-SSANGKIYEOK", 0x11ED), ("HENTAIGANA LETTER E-1", 0x1B001),
+        ("HIGH OCTET PRESET", 0x81), ("HOP", 0x81), ("HORIZONTAL TABULATION", 0x9), ("HORIZONTAL TABULATION SET", 0x88),
+        ("HORIZONTAL TABULATION WITH JUSTIFICATION", 0x89), ("HT", 0x9), ("HTJ", 0x89), ("HTS", 0x88), ("IND", 0x84), ("INDEX", 0x84),
+        ("INFORMATION SEPARATOR FOUR", 0x1C), ("INFORMATION SEPARATOR ONE", 0x1F), ("INFORMATION SEPARATOR THREE", 0x1D),
+        ("INFORMATION SEPARATOR TWO", 0x1E), ("KANNADA LETTER LLLA", 0xCDE), ("LAO LETTER FO FAY", 0xE9F), ("LAO LETTER FO FON", 0xE9D),
+        ("LAO LETTER LO", 0xEA5), ("LAO LETTER RO", 0xEA3), ("LATIN CAPITAL LETTER GHA", 0x1A2), ("LATIN SMALL LETTER GHA", 0x1A3),
+        ("LEFTWARDS TRIANGLE-HEADED ARROW WITH DOUBLE VERTICAL STROKE", 0x2B7A), ("LF", 0xA), ("LINE FEED", 0xA), ("LINE TABULATION", 0xB),
+        ("LINE TABULATION SET", 0x8A), ("LOCKING-SHIFT ONE", 0xE), ("LOCKING-SHIFT ZERO", 0xF), ("LRE", 0x202A), ("LRI", 0x2066), ("LRM", 0x200E),
+        ("LRO", 0x202D), ("MEDEFAIDRIN CAPITAL LETTER H", 0x16E56), ("MEDEFAIDRIN CAPITAL LETTER NG", 0x16E57),
+        ("MEDEFAIDRIN SMALL LETTER H", 0x16E76), ("MEDEFAIDRIN SMALL LETTER NG", 0x16E77), ("MESSAGE WAITING", 0x95), ("MICR DASH SYMBOL", 0x2449),
+        ("MICR ON US SYMBOL", 0x2448), ("MMSP", 0x205F), ("MVS", 0x180E), ("MW", 0x95), ("MYANMAR LETTER KHAMTI LLA", 0xAA6E), ("NAK", 0x15),
+        ("NBH", 0x83), ("NBSP", 0xA0), ("NEGATIVE ACKNOWLEDGE", 0x15), ("NEL", 0x85), ("NEW LINE", 0xA), ("NEXT LINE", 0x85), ("NL", 0xA),
+        ("NNBSP", 0x202F), ("NO BREAK HERE", 0x83), ("NUL", 0x0), ("NULL", 0x0), ("OPERATING SYSTEM COMMAND", 0x9D), ("OSC", 0x9D), ("PAD", 0x80),
+        ("PADDING CHARACTER", 0x80), ("PARTIAL LINE BACKWARD", 0x8C), ("PARTIAL LINE DOWN", 0x8B), ("PARTIAL LINE FORWARD", 0x8B),
+        ("PARTIAL LINE UP", 0x8C), ("PDF", 0x202C), ("PDI", 0x2069), ("PLD", 0x8B), ("PLU", 0x8C), ("PM", 0x9E),
+        ("PRESENTATION FORM FOR VERTICAL RIGHT WHITE LENTICULAR BRACKET", 0xFE18), ("PRIVACY MESSAGE", 0x9E), ("PRIVATE USE ONE", 0x91),
+        ("PRIVATE USE TWO", 0x92), ("PRIVATE USE-1", 0x91), ("PRIVATE USE-2", 0x92), ("PU1", 0x91), ("PU2", 0x92), ("RECORD SEPARATOR", 0x1E),
+        ("REVERSE INDEX", 0x8D), ("REVERSE LINE FEED", 0x8D), ("RI", 0x8D), ("RIGHTWARDS TRIANGLE-HEADED ARROW WITH DOUBLE VERTICAL STROKE", 0x2B7C),
+        ("RLE", 0x202B), ("RLI", 0x2067), ("RLM", 0x200F), ("RLO", 0x202E), ("RS", 0x1E), ("SCI", 0x9A), ("SET TRANSMIT STATE", 0x93), ("SGC", 0x99),
+        ("SHIFT IN", 0xF), ("SHIFT OUT", 0xE), ("SHY", 0xAD), ("SI", 0xF), ("SINGLE CHARACTER INTRODUCER", 0x9A),
+        ("SINGLE GRAPHIC CHARACTER INTRODUCER", 0x99), ("SINGLE SHIFT THREE", 0x8F), ("SINGLE SHIFT TWO", 0x8E), ("SINGLE-SHIFT-2", 0x8E),
+        ("SINGLE-SHIFT-3", 0x8F), ("SO", 0xE), ("SOH", 0x1), ("SOS", 0x98), ("SP", 0x20), ("SPA", 0x96), ("SS2", 0x8E), ("SS3", 0x8F), ("SSA", 0x86),
+        ("ST", 0x9C), ("START OF GUARDED AREA", 0x96), ("START OF HEADING", 0x1), ("START OF PROTECTED AREA", 0x96), ("START OF SELECTED AREA", 0x86),
+        ("START OF STRING", 0x98), ("START OF TEXT", 0x2), ("STRING TERMINATOR", 0x9C), ("STS", 0x93), ("STX", 0x2), ("SUB", 0x1A),
+        ("SUBSTITUTE", 0x1A), ("SUNDANESE LETTER ARCHAIC I", 0x1BBD), ("SYN", 0x16), ("SYNCHRONOUS IDLE", 0x16),
+        ("SYRIAC SUBLINEAR COLON SKEWED LEFT", 0x709), ("TAB", 0x9), ("TIBETAN MARK BKA- SHOG GI MGO RGYAN", 0xFD0), ("UNIT SEPARATOR", 0x1F),
+        ("US", 0x1F), ("VERTICAL TABULATION", 0xB), ("VERTICAL TABULATION SET", 0x8A), ("VT", 0xB), ("VTS", 0x8A),
+        ("WEIERSTRASS ELLIPTIC FUNCTION", 0x2118), ("WJ", 0x2060), ("YI SYLLABLE ITERATION MARK", 0xA015), ("ZWJ", 0x200D), ("ZWNBSP", 0xFEFF),
+        ("ZWNJ", 0x200C), ("ZWSP", 0x200B),
+    ];
 
     fn hex(s: &[char], i: usize, n: usize) -> R<u32> {
         let digits = s.get(i..i + n).ok_or(Bad)?;
@@ -1061,7 +1176,7 @@ mod py {
                 self.pos += 1;
                 return Ok(Tok::SpecColon);
             }
-            let op = *OPERATORS.iter().find(|op| starts_with(&self.src, self.pos, op)).ok_or(Bad)?;
+            let op = *OPERATORS.iter().find(|op| op.starts_with(c) && starts_with(&self.src, self.pos, op)).ok_or(Bad)?;
             self.pos += op.len();
             match op {
                 "(" | "[" | "{" => {
@@ -1090,7 +1205,7 @@ mod py {
             if matches!(self.at(0), Some('"' | '\'')) && ["b", "r", "u", "f", "br", "rb", "fr", "rf"].contains(&word.to_ascii_lowercase().as_str()) {
                 return self.string(&word);
             }
-            if let Some(keyword) = KEYWORDS.iter().find(|k| **k == word) {
+            if let Some(keyword) = KEYWORDS.iter().find(|k| k.as_bytes()[0] == word.as_bytes()[0] && **k == word) {
                 return Ok(Tok::Op(keyword));
             }
             if word.is_ascii() {
@@ -1331,7 +1446,7 @@ mod py {
             let value = if self.op()? == "yield" { self.yield_expr()? } else { self.star_expressions()? };
             let debug = self.eat("=")?;
             self.op()?;
-            let shown: String = self.src[start..self.tok_start].iter().collect();
+            let shown: Option<String> = debug.then(|| self.src[start..self.tok_start].iter().collect());
             let mut conversion = None;
             if self.eat("!")? {
                 // The conversion comes at once after the `!`.
@@ -1354,7 +1469,7 @@ mod py {
             self.fields.pop();
             if debug {
                 // `{x=}` shows its own source, then the value, with repr unless told otherwise.
-                parts.push(FPart::Literal(Some(shown)));
+                parts.push(FPart::Literal(shown));
                 if conversion.is_none() && spec.is_none() {
                     conversion = Some('r');
                 }
@@ -1519,8 +1634,9 @@ mod py {
 
         /// `bitwise_or` down to `term`, by precedence: every level is left-associative.
         fn binary(&mut self, min: u8) -> R<Expr> {
+            let before = std::mem::take(&mut self.links);
             let mut left = self.factor()?;
-            let mut chain = 0;
+            let mut chain = self.links;
             loop {
                 let op = self.op()?;
                 let level = match op {
@@ -1535,14 +1651,13 @@ mod py {
                 if level < min {
                     break;
                 }
-                chain += 1;
-                if chain > MAX_CHAIN {
-                    return Err(Bad);
-                }
                 self.next()?;
+                self.links = 0;
                 let right = self.binary(level + 1)?;
+                chain = link(chain.max(self.links))?;
                 left = Expr::Binary(Box::new(left), op, Box::new(right));
             }
+            self.links = before.max(chain);
             Ok(left)
         }
 
@@ -1566,18 +1681,17 @@ mod py {
         }
 
         fn primary(&mut self) -> R<Expr> {
+            let before = std::mem::take(&mut self.links);
             let mut value = self.atom()?;
-            let mut chain = 0;
+            let mut chain = self.links;
             loop {
                 let op = self.op()?;
                 if !matches!(op, "." | "(" | "[") {
+                    self.links = before.max(chain);
                     return Ok(value);
                 }
-                chain += 1;
-                if chain > MAX_CHAIN {
-                    return Err(Bad);
-                }
                 self.next()?;
+                self.links = 0;
                 value = match op {
                     "." => Expr::Attribute(Box::new(value), self.name()?),
                     "(" => {
@@ -1586,6 +1700,7 @@ mod py {
                     }
                     _ => Expr::Subscript(Box::new(value), Box::new(self.slices()?)),
                 };
+                chain = link(chain.max(self.links))?;
             }
         }
 
@@ -1673,6 +1788,7 @@ mod py {
 
         fn lambda(&mut self) -> R<Expr> {
             self.expect("lambda")?;
+            self.nest()?; // a default can be a lambda too, as the body can
             let mut p = Params::default();
             let (mut defaulted, mut star, mut slash, mut closed, mut bare_star) = (false, false, false, false, false);
             while self.op()? != ":" {
@@ -1723,7 +1839,6 @@ mod py {
                 return Err(Bad);
             }
             self.expect(":")?;
-            self.nest()?;
             let body = self.expression()?;
             self.nesting -= 1;
             Ok(Expr::Lambda(Box::new(p), Box::new(body)))
@@ -1927,13 +2042,9 @@ mod py {
         }
         // A dict keyed by `keyword.arg`: a repeated name keeps its first place and its last value,
         // and `**x` has the key None, which `json.dumps` writes as "null".
-        let mut by_name: Vec<(Option<&str>, Literal)> = Vec::new();
+        let mut by_name: IndexMap<Option<&str>, Literal> = IndexMap::new();
         for (name, value) in keywords {
-            let value = literal(value).ok()?;
-            match by_name.iter_mut().find(|(seen, _)| *seen == name.as_deref()) {
-                Some(slot) => slot.1 = value,
-                None => by_name.push((name.as_deref(), value)),
-            }
+            by_name.insert(name.as_deref(), literal(value).ok()?);
         }
         let mut arguments = Map::new();
         for (name, value) in by_name {
@@ -1973,17 +2084,19 @@ mod py {
             },
             Expr::Tuple(elts) | Expr::List(elts) => Literal::Sequence(elts.iter().map(literal).collect::<R<_>>()?),
             Expr::Dict(items) => {
-                let mut dict: Vec<(Literal, Literal)> = Vec::new();
+                // A repeated key keeps its first place and spelling, and takes the last value.
+                let mut dict: IndexMap<String, (Literal, Literal)> = IndexMap::new();
                 for (key, value) in items {
                     let key = literal(key.as_ref().ok_or(Bad)?)?;
                     let value = literal(value)?;
-                    let hash = key_identity(&key).ok_or(Bad)?;
-                    match dict.iter_mut().find(|(seen, _)| key_identity(seen).as_ref() == Some(&hash)) {
-                        Some(slot) => slot.1 = value,
-                        None => dict.push((key, value)),
+                    match dict.entry(key_identity(&key).ok_or(Bad)?) {
+                        Entry::Occupied(mut same) => same.get_mut().1 = value,
+                        Entry::Vacant(new) => {
+                            new.insert((key, value));
+                        }
                     }
                 }
-                Literal::Dict(dict)
+                Literal::Dict(dict.into_values().collect())
             }
             _ => return Err(Bad),
         })

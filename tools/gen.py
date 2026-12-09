@@ -27,7 +27,7 @@ FORMATS = [
     "I will look that up. <tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"x\"}}</tool_call> Done.",
 ]
 SPLICE = ["<|tool_call_start|>", "<|tool_call_end|>", "<tool_call>", "</tool_call>", "<|tool_call>", "<tool_call|>", '<|"|>',
-          "<function=f>", "</function>", "<parameter=q>", "</parameter>", "call:", "[", "]", "(", ")", "{", "}", ",", ":", "=",
+          "<function=f>", "</function>", "<parameter=q>", "</parameter>", "<function=", "<function=g >", "<parameter=", "<parameter=k\t>", "call:", "[", "]", "(", ")", "{", "}", ",", ":", "=",
           '"', "'", "\\", "\n", " ", "None", "True", "False", "null", "true", "-1", "1.5", "1e3", "0x1f", "1_000", "10j",
           "{1, 2}", "(1, 2)", "b'x'", "f'x'", "'a' 'b'", "...", "**k", "*a", "lambda: 0", "2+2", "x.y", "f()", "’", "“", "東京", "é",
           "\u00a0", "\u200b", "_", "\t"]
@@ -89,8 +89,16 @@ NUMBERS = ["0", "1", "-1", "+2", "1_000", "0x1f", "0o17", "0b1_0", "00", "1.5", 
            "09.5", "1_0.0_1", "10j", "1.5J", "123456789012345678", "9223372036854775807", "-9223372036854775808", "18446744073709551615",
            "4e-324", "1e22", "1e16", "1e15", "0.0001", "0.00001", "123456789.125", "5e-324", "1.7976931348623157e308", "0.1", "2.5e-5"]
 Q3 = "'" * 3
+# `\N{...}`: Python takes a name or an alias spelled out in full, in any case; the two computed
+# families in capitals only; nothing looser, no named sequence, no name newer than Unicode 15.1.
+NAMED = ["'\\N{%s}'" % n for n in [
+    "-", "-1", "", " ", "latin small letter a", "Latin Small Letter A", "LATINSMALLLETTERA", "LATIN_SMALL_LETTER_A", "LATIN SMALL LETTER A ", "LATIN-SMALL LETTER A",
+    "LF", "lf", "NUL", "BELL", "ALERT", "LINEFEED", "VS1", "vs17", "VS256", "VS257", "VS01", "TIBETAN LETTER -A", "TIBETAN LETTER-A", "HANGUL JUNGSEONG O-E",
+    "HANGUL JUNGSEONG OE", "CJK UNIFIED IDEOGRAPH-4E00", "CJK UNIFIED IDEOGRAPH-04E00", "CJK UNIFIED IDEOGRAPH-4e00", "cjk unified ideograph-4e00",
+    "CJK UNIFIED IDEOGRAPH-2B73A", "CJK UNIFIED IDEOGRAPH-323B0", "HANGUL SYLLABLE GA", "hangul syllable ga", "HANGUL SYLLABLE G", "TANGUT IDEOGRAPH-17000",
+    "KEYCAP NUMBER SIGN", "CYRILLIC CAPITAL LETTER TJE", "É"]] + ["f'\\N{-}'", "f'\\N{lf}{x}'", "rf'\\N{-}'", "b'\\N{-}'"]
 STRINGS = ['"x"', "'x'", '"Manila weather"', "'a' 'b'", '"a" "b" \'c\'', "u'x'", "r'\\n'", "R'\\d'", Q3 + "x\ny" + Q3, '"""q"""', "'it\\'s'", '"it\'s"',
-           "'say \"hi\"'", "'\\x41\\101\\u00e9\\n\\t\\\\'", "'\\N{DIGIT ONE}'", "'\\N{LINE FEED}'", "'\\N{nope}'", "'\\x4'", "'\\d'", "'\\0'", "'東京'",
+           "'say \"hi\"'", "'\\x41\\101\\u00e9\\n\\t\\\\'", "'\\N{DIGIT ONE}'", "'\\N{LINE FEED}'", "'\\N{nope}'", *NAMED, "'\\x4'", "'\\d'", "'\\0'", "'東京'",
            "'é\\u200b\\x7f'", "''", '""', "b'x'", "rb'\\x'", "Br'y'", "b'a' b'b'", "f'x'", "f'{x}'", "f'{x!r:>{w}}'", "f'{x=}'", "F'{{}}'",
            "rf'{x}\\n'", "f'a' 'b'", "'a' f'{b}'", "f'{x:{y}}'", "f'{\"k\"}'", "f'{x}", "f'}'", "f'{}'", "f'{x!z}'", "f'{lambda: 0}'",
            "f'{(lambda: 0)}'", "f'{x, y}'", "f'{x:=5}'", "f'{ {1: 2}[1] }'", "f" + Q3 + "{\nx\n}" + Q3, "'x", '"x', Q3 + "x", "ur'x'", "bf'x'", "'a' b'b'"]
@@ -99,7 +107,7 @@ ATOMS = ["None", "True", "False", "...", "()", "[]", "{}", "set()", "(1,)", "(1,
          "[*a]", "(yield)", "(yield x)", "(yield from x)", "(x := 1)", "(x for x in y)", "[x for x in y if z]", "{x: y for x, y in z}", "{x async for x in y}",
          "lambda: 0", "lambda x, /, y=1, *a, k, **kw: x", "lambda *, k: k", "lambda *: 0", "lambda x=1, y: 0", "x if y else z", "not x", "await x",
          "x[1:2, ::3]", "x[*a]", "x[a:=1]", "x[:]", "a < b <= c != d is not e not in f", "a or b and not c", "-x ** -y", "(a, b)[0]", "1 .real", "1.5.real",
-         "0x1f.x", "True.x", "'s'.join", "f().g", "f[0].g", "(lambda: 0).g", "(a + b).g", "[1, 2].g", "{1: 2}.g", "(a if b else c).g", "(not a).g", "(-a).g",
+         "0x1f.x", "True.x", "'s'.join", "f().g", "f[0].g", "(lambda: 0).g", "(a + b).g", "((a + b) * c).g", "(a.b)[0].c", "(((a)))", "[1, 2].g", "{1: 2}.g", "(a if b else c).g", "(not a).g", "(-a).g",
          "(a, b).g", "(x for x in y).g", "f'{x}'.g", "b'x'.g", "10j.g", "1e999.g", "....g", "(yield).g", "(await a).g", "(a := 1).g", "a[1:2].g", "a[b, c].g",
          "f(*a, b=1, **c).g", "f(x for x in y).g", "(a ** b).g", "(a < b).g", "(a or b).g", "[x for x in y].g", "{**a}.g", "(*a,).g", "'it\\'s'.g", "'\\n\\x00é'.g"]
 GLUE = [" ", "", ", ", " + ", " - ", " * ", " ** ", " // ", " @ ", " | ", " & ", " ^ ", " << ", " == ", " != ", " < ", " >= ", " <> ", " and ", " or ", " in ",
