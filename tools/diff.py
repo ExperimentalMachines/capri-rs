@@ -45,9 +45,10 @@ def where(a, b, path="$"):
 
 def cmd_eval(path, show=15):
     text = Path(path).read_bytes()
-    py = subprocess.run([PYTHON, str(ROOT / "tools" / "py_eval.py")], input=text, capture_output=True, check=True).stdout.decode().splitlines()
-    rs = subprocess.run([BIN, "eval"], input=text, capture_output=True, check=True).stdout.decode().splitlines()
-    requests = [l for l in text.decode().splitlines() if l.strip()]
+    py = subprocess.run([PYTHON, str(ROOT / "tools" / "py_eval.py")], input=text, capture_output=True, check=True).stdout.decode()
+    rs = subprocess.run([BIN, "eval"], input=text, capture_output=True, check=True).stdout.decode()
+    # Lines end at "\n" only: a reply can hold U+2028 or U+0085, which str.splitlines would cut at.
+    requests, py, rs = ([l for l in t.split("\n") if l.strip()] for t in (text.decode(), py, rs))
     if not len(requests) == len(py) == len(rs):
         sys.exit(f"{len(requests)} requests, {len(py)} python answers, {len(rs)} rust answers")
     counts, bad = {}, []
