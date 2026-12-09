@@ -53,8 +53,11 @@ pub fn build(by_suite: &IndexMap<String, Vec<Case>>, results: &IndexMap<String, 
     }
 }
 
-/// The rows of the summary table: the title, and the cell as Python's `str()` prints it.
-const SUMMARY_COLUMNS: [(&str, fn(&Summary) -> String); 12] = [
+/// A title, and the cell under it as Python's `str()` prints it.
+type Column<T> = (&'static str, fn(&T) -> String);
+
+/// The rows of the summary table.
+const SUMMARY_COLUMNS: [Column<Summary>; 12] = [
     ("Called when needed", |s| s.called_when_needed.clone()),
     ("Called when not needed", |s| s.called_when_not_needed.clone()),
     ("Called, either fine", |s| s.called_either_fine.clone()),
@@ -70,14 +73,15 @@ const SUMMARY_COLUMNS: [(&str, fn(&Summary) -> String); 12] = [
 ];
 
 /// The columns each engine has in the per-tool table.
-const PER_TOOL: [(&str, fn(&ToolStats) -> String); 3] = [
+const PER_TOOL: [Column<ToolStats>; 3] = [
     ("needed", |t| t.called_when_needed.clone()),
     ("near miss", |t| t.near_miss_called_anything.clone()),
     ("unasked", |t| t.called_unasked.to_string()),
 ];
 
 /// The kinds of row a diff lists, as the Markdown names them.
-const LISTED: [(&str, fn(&Diff) -> &[RowRef]); 3] = [("lost", |d| &d.lost_rows), ("gained", |d| &d.gained_rows), ("changed tool", |d| &d.changed_tool_rows)];
+const LISTED: [Listed; 3] = [("lost", |d| &d.lost_rows), ("gained", |d| &d.gained_rows), ("changed tool", |d| &d.changed_tool_rows)];
+type Listed = (&'static str, fn(&Diff) -> &[RowRef]);
 
 fn table(header: Vec<String>, rows: Vec<Vec<String>>) -> Vec<String> {
     let line = |cells: &[String]| format!("| {} |", cells.join(" | "));
