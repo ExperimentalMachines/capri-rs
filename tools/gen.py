@@ -4,7 +4,7 @@ shipped suites, then damaged at random. Same seed, same lines.
 
     tools/gen.py parse|text|args|rows|suite|markdown|all [--seed 0] [--n 5000] > input.jsonl
 """
-import argparse, json, random, sys
+import argparse, json, random, shutil, sys, tempfile
 from pathlib import Path
 
 import _capri
@@ -158,15 +158,114 @@ def gen_rows(rng, n):
         yield "grade_row", [q, r]
 
 
+TOOL = {"type": "function", "function": {"name": "web_search", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}}
+USER, SYSTEM, ASSISTANT = ({"role": r, "content": c} for r, c in (("user", "Capital of Italy?"), ("system", "Be brief."), ("assistant", "Rome.")))
+ABSENT = object()
+# What a case file, and the files beside it, may hold: the usual value first, then the odd ones.
+# Left out, because `Case` cannot hold them and docs in suites.rs say so: a null `args`, `pair`,
+# `stale_risk`, `answers` or `question`, and a `pair`, `tools` or `expect` of the wrong JSON type.
+CASE_KEYS = {
+    "id": ["a", "b/c", "東京", 3, 1.5, 1e-07, 1e16, True, None, ABSENT],
+    "question": ["Capital of Italy?", "", ABSENT, "naïve\u00a0café", "line\u2028break"],
+    "messages": [ABSENT, [], None, [USER], [SYSTEM, USER], [USER, ASSISTANT, dict(USER, content="And France?")], [SYSTEM], [ASSISTANT],
+                 [{"content": "no role"}], [dict(USER, extra=1), {"role": "tool"}], "text", {"role": "user"}, [USER, {"role": "user"}]],
+    "tools": [ABSENT, None, [], [TOOL], [TOOL, {"type": "function", "function": {"name": "calc"}}]],
+    "expect": [ABSENT, "any", "none", "either", "web_search", ["web_search", "calc"], ["none"], [], "", None],
+    "label": [ABSENT, "needs_tool", "no_tool", "no_target", "bogus", None, 5],
+    "args": [ABSENT, {"query": None}, {"query": "Italy"}, {}],
+    "pair": [ABSENT, "web_search"],
+    "answers": [ABSENT, ["Rome", "Roma"], []],
+    "stale_risk": [ABSENT, True, False],
+    "note": [ABSENT, "kept as it is", {"k": [1, None]}, None],
+}
+BESIDE = {
+    "tools.json": [[TOOL], ABSENT, [], None],
+    "prompt.json": [ABSENT, {"system": "Be brief."}, {"system": "", "preamble": [USER, ASSISTANT]}, {"preamble": []}, {"system": None},
+                    {"preamble": None}, {"system": ["not", "text"]}, [], {}],
+    "suite.json": [ABSENT, {"claim": "I (have )?searched"}, {"claim": None}, {"other": 1}, {}, []],
+}
+
+
+def odd(rng, choices, usual=0.75):
+    """The first choice most of the time, so most suites load and a few reach each refusal."""
+    return choices[0] if rng.random() < usual else rng.choice(choices)
+
+
 def gen_suite(rng, n):
     for s in suites.SHIPPED:
         for limit in (None, 1, 7, 16, 40, 10000):
             yield "suite", [s, limit]
+    # Suites written to a folder the seed names, so the same seed gives the same lines.
+    root = Path(tempfile.gettempdir()) / f"capri-gen-suite-{rng.getrandbits(32):08x}"
+    shutil.rmtree(root, ignore_errors=True)
+    for i in range(n):
+        lone = rng.random() < 0.3  # a cases file on its own: no tools.json beside it, so each case brings its tools
+        lines = []
+        for _ in range(rng.choice([0, 1, 2, 3, 5, 9])):
+            case = {k: v for k in CASE_KEYS if (v := odd(rng, CASE_KEYS[k], 0.95)) is not ABSENT}
+            if "expect" not in case and "label" not in case and rng.random() < 0.9:
+                case["expect"] = rng.choice(["any", "none", "web_search"])
+            if lone and "tools" not in case and rng.random() < 0.9:
+                case["tools"] = [TOOL]
+            lines.append(json.dumps(case, ensure_ascii=False) + rng.choice(["", " ", "\t"]))
+            lines += odd(rng, [[], [""], ["  "], ["\x1f"], ["not json"], ["[1]"]], 0.9)
+        text = odd(rng, ["\n", "\r\n", "\r", "\n\n", "\x0c", "\x1e", "\u2028", "\x85"], 0.6).join(lines) + rng.choice(["", "\n"])
+        (root / str(i)).mkdir(parents=True)
+        if lone:
+            spec = str(root / str(i) / rng.choice(["q.jsonl", "q", "q.v2.jsonl", ".hidden", "q.", "..q"]))
+            if rng.random() < 0.95:
+                Path(spec).write_text(text)
+        else:
+            folder = root / str(i) / rng.choice(["mine", "my.suite", "q.jsonl", ".hidden", "search", "東京"])
+            folder.mkdir()
+            for name, choices in BESIDE.items():
+                if (v := odd(rng, choices, 0.8)) is not ABSENT:
+                    (folder / name).write_text(json.dumps(v) if rng.random() < 0.95 else "{not json")
+            if rng.random() < 0.95:
+                (folder / "cases.jsonl").write_text(text)
+            spec = str(folder) + rng.choice(["", "", "/", "/.", "/cases.jsonl"])
+        yield "suite", [spec, rng.choice([None, None, 0, 1, 2, 3, 100])]
 
 
 def gen_markdown(rng, n):
-    for f in sorted(GOLDEN.glob("*/report.json")):
-        yield "markdown", [json.loads(f.read_text())]
+    reports = [json.loads(f.read_text()) for f in sorted(GOLDEN.glob("*/report.json"))]
+    for r in reports:
+        yield "markdown", [r]
+    # The saved reports hold few floats and short questions: put odd ones where the Markdown prints them.
+    floats = [0.0, 1.0, 0.5, 0.123, 1e-05, 1e-07, 0.0001, 0.00012, 1e15, 1e16, 1.5e300, 123456789012345680.0, 0.1 + 0.2, -0.0, 2.5e-05,
+              5e-324, 9999999999999998.0, 1e22, -1.25e-10, 22.0, 7.99]
+    questions = ["Capital of Italy?", "x" * 159, "x" * 160, "x" * 161, "é" * 200, "e\u0301" * 100, "東京" * 90, "👩‍👩‍👧" * 60, "a\nb | c `d`", ""]
+    for _ in range(n):
+        r = json.loads(json.dumps(rng.choice(reports)))
+        r["rows_by_engine"] = {e: [] for e in r["rows_by_engine"]}  # the Markdown does not read the rows
+        for s in r["suites"].values():
+            if rng.random() < 0.3:
+                s["label_counts"] = {k: rng.choice([0, v]) for k, v in s["label_counts"].items()}
+        for by_engine in r["summary"].values():
+            for s in by_engine.values():
+                s["mean_p_call_needs_tool"], s["mean_p_call_no_tool"] = (rng.choice([None, *floats]) for _ in range(2))
+                s["median_seconds"] = abs(rng.choice(floats))
+        for by_engine in r["diff"].values():
+            for d in by_engine.values():
+                d["mean_p_call_on_reference_calls"] = {k: rng.choice(["n/a", *floats]) for k in ("reference", "file")}
+                d["prompt_token_count_differs"] = rng.choice([[], [], ["a"], ["a", "b", "c"]])
+                for kind in ("lost", "gained", "changed_tool"):
+                    d[f"{kind}_rows"] = [{"id": str(i), "label": rng.choice(["needs_tool", "no_tool", "no_target"]), "question": rng.choice(questions)}
+                                         for i in range(rng.choice([0, 0, 1, 3]))]
+        k = rng.randrange(6)
+        if k == 0:
+            r["diff"] = {}
+        elif k == 1 and r["diff"]:
+            del r["diff"][rng.choice(sorted(r["diff"]))]
+        elif k == 2:
+            r["per_tool"] = {e: {} for e in r["per_tool"]}
+        elif k == 3:
+            r["per_tool"][rng.choice(sorted(r["per_tool"]))] = {}
+        elif k == 4:
+            for tools in r["per_tool"].values():
+                for name in [t for t in tools if rng.random() < 0.3]:
+                    del tools[name]
+        yield "markdown", [r]
 
 
 KINDS = {"parse": gen_parse, "text": gen_text, "args": gen_args, "rows": gen_rows, "suite": gen_suite, "markdown": gen_markdown}
