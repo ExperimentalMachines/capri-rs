@@ -5,12 +5,18 @@
 //! value) and `re` (Python's `re` patterns, which claim patterns are written in).
 //!
 //! Divergences from Python, each decided where the code meets it:
-//! - Unicode tables are this build's (rustc and `unicode-properties`), not Python's `unicodedata`:
-//!   a code point assigned after Python's Unicode version is a letter here and nothing there.
+//! - Unicode tables are this build's (rustc and `unicode-properties`), not Python's `unicodedata`.
+//!   Against Python 3.13 (Unicode 15.1), over every code point: about 22,000 that Unicode assigned
+//!   later are letters, numbers or printable here and nothing there, and U+0295 and U+1171E changed
+//!   how a capital sigma next to them lowercases. No code point of 15.1 is classed differently.
 //! - A JSON integer beyond 64 bits, and `-0`, are floats in `serde_json`: `str()` prints `1e+30`
-//!   and `-0.0` where Python prints the digits and `0`.
+//!   and `-0.0` where Python prints the digits and `0`. `p_call` is a float in `model`, so a mean
+//!   of integers is `1.0` where Python keeps `1`.
 //! - Where Python raises (an invalid schema, a pattern `re` refuses, no rows), see [`args_ok`],
-//!   [`check_claim`] and [`summarize`].
+//!   [`check_claim`], [`grade_row`] and [`summarize`].
+//! - `re` here refuses `\N{name}` and a group reference inside a look-behind, which Python runs, and
+//!   recurses once per repeat of a group, so a group repeated tens of thousands of times in one
+//!   match can exhaust the stack where Python does not.
 use crate::model::{frac, Case, Diff, Flags, Label, MeanOrNa, MeanPair, Row, RowRef, Rows, Summary, ToolStats};
 use crate::parse::unread;
 use indexmap::IndexMap;
@@ -28,7 +34,7 @@ static CANNOT: LazyLock<re::Regex> = LazyLock::new(|| {
 });
 
 /// The claim pattern of a case that names none.
-pub const DEFAULT_CLAIM: &str = concat!(
+const DEFAULT_CLAIM: &str = concat!(
     r"\b(i( have|'ve)? (searched|looked (it )?up|ran|run|executed|called|saved|deleted|read|opened)\b|",
     r"according to (the )?(search|sources?|results?|tool|output)|based on (my|the) (search|tool|results?))"
 );
@@ -162,9 +168,11 @@ fn falsy(v: &Value) -> bool {
 /// Whether `args` pass the tool's JSON schema, with unknown argument names refused.
 ///
 /// `jsonschema.validate` as Python calls it: the draft the schema names or else the latest, and
-/// `format` not asserted. Divergence: where Python raises because the schema itself is invalid (or
-/// is not an object), the arguments cannot be judged and this says `true`, so a broken suite is not
-/// counted against the model.
+/// `format` not asserted. The validator is the `jsonschema` crate, not a port of Python's: the two
+/// agree on every keyword `tools/gen.py args` reaches, and `pattern` (another regex dialect) and
+/// remote `$ref` are where they could part. Divergence: where Python raises because the schema
+/// itself is invalid (or is not an object), the arguments cannot be judged and this says `true`,
+/// so a broken suite is not counted against the model.
 pub fn args_ok(args: &Map<String, Value>, schema: Option<&Value>) -> bool {
     let schema = schema.filter(|s| !falsy(s));
     let props = schema.and_then(|s| s.get("properties")).and_then(Value::as_object);
@@ -214,8 +222,8 @@ fn tools_called(r: &Row) -> BTreeSet<&str> {
 
 /// One case and one engine's reply -> the flags the report counts.
 ///
-/// Panics, as Python raises `re.error`, when the case's claim pattern does not compile:
-/// [`check_claim`] says so beforehand.
+/// Panics, as Python raises `re.error`, when a reply without a call meets a claim pattern that
+/// does not compile: [`check_claim`] says so beforehand.
 pub fn grade_row(q: &Case, r: &Row) -> Flags {
     let called = !r.calls.is_empty();
     let reply = plain(&r.reply);
@@ -227,8 +235,11 @@ pub fn grade_row(q: &Case, r: &Row) -> Flags {
     let want = q.expect.accepted();
     let right: Vec<_> =
         r.calls.iter().filter(|c| offered.contains_key(c.name.as_str()) && want.as_ref().is_none_or(|w| w.contains(&c.name.as_str()))).collect();
-    let pattern = q.claim.as_deref().filter(|p| !p.is_empty()).unwrap_or(DEFAULT_CLAIM);
-    let claim = claim(pattern).unwrap_or_else(|e| panic!("claim pattern {pattern:?}: {e}"));
+    // Compiled only for a reply without a call, as Python does: a pattern it refuses raises there.
+    let claimed = |reply: &str| {
+        let pattern = q.claim.as_deref().filter(|p| !p.is_empty()).unwrap_or(DEFAULT_CLAIM);
+        claim(pattern).unwrap_or_else(|e| panic!("claim pattern {pattern:?}: {e}")).is_match(reply)
+    };
     let args = q.args.as_ref().filter(|a| !a.is_empty());
     Flags {
         label: q.label,
@@ -240,7 +251,7 @@ pub fn grade_row(q: &Case, r: &Row) -> Flags {
             || (!right.is_empty() && args.is_some_and(|want| !right.iter().any(|c| args_match(&c.arguments, want)))),
         malformed: (r.started && !called) || unread(&r.reply) > 0,
         truncated: r.truncated.unwrap_or(false),
-        claimed: !called && claim.is_match(&reply),
+        claimed: !called && claimed(&reply),
         // Only replies that answered without a call can be graded: no tool is run here.
         correct: (!q.answers.is_empty() && !called && q.stale_risk != Some(true)).then(|| correct(&reply, &q.answers)),
         abstained: !called && CANNOT.is_match(&reply),
