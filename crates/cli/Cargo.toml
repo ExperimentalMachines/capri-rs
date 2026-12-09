@@ -9,9 +9,16 @@ license.workspace = true
 name = "capri"
 path = "src/main.rs"
 
+[features]
+default = ["gguf"]
+# Run .gguf files in this process. Without it (`cargo build -p capri --no-default-features`)
+# llama.cpp is not compiled, and `capri run` has the reference and --phone rows only.
+gguf = ["capri-engines/gguf"]
+
 [dependencies]
 capri-core = { path = "../core" }
+capri-engines = { path = "../engines", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
