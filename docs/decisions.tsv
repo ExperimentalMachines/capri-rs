@@ -4,3 +4,7 @@ ts	phase	decision	why	evidence	result
 2026-12-09T13:44:11Z	frame	built one differential tool for every pure function	each module can be checked alone, on inputs it has not seen	tools/gen.py, tools/diff.py, capri eval	stubs panic as expected
 2026-12-09T13:44:11Z	frame	suite data is compiled into the binary	a named suite then needs no data path at run time	crates/core/Cargo.toml include_dir	open
 2026-12-09T13:44:11Z	frame	used a differential property test in place of STITCH++	Docker is not running on this machine	tools/gen.py	open
+2026-12-09T14:25:30Z	parser	ran two subagents on the parser and had a third score them	the parser is the riskiest module and one attempt could lock in the wrong shape	branches parse-a, parse-b	both chose a hand-written Python expression reader; both stopped at their budget
+2026-12-09T14:25:31Z	parser	built on candidate b	a hangs for over 15 s on 200,000-item flat inputs and b reads them; b separates tokens, grammar, values and unparse; b has no expect or unwrap	judge report; /tmp/arena-hard.jsonl: a differs on 8 of 30,986, b on 12	b with a's unicode_names2 4 differs on 3
+2026-12-09T14:25:31Z	integrate	merged suites, report and grade and ran the saved reports through both builds	the reports are what a user reads	tools/diff.py golden	4 of 4 runs: report.md same bytes, report.json same values
+2026-12-09T14:25:31Z	integrate	left integers beyond 64 bits as floats	exact integers need serde_json arbitrary_precision, which breaks serde flatten in model.rs	crates/core/src/parse.rs module doc	documented divergence
