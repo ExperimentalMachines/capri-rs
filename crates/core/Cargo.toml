@@ -10,3 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 indexmap.workspace = true
 include_dir = "0.7"
+# Python's `jsonschema.validate`, `str.isalnum`/`isprintable`: the grading rules lean on both.
+jsonschema = { version = "0.65", default-features = false }
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+num-bigint = "0.4"
