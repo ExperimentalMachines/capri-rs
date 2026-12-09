@@ -23,7 +23,7 @@
 //!   `pair` and `stale_risk`, and as `[]` for `answers`.
 //! - `serde_json` reads stricter JSON than `json.loads`: no `NaN` or `Infinity`, no lone
 //!   surrogates, and an integer beyond 64 bits becomes a float.
-use crate::model::Case;
+use crate::model::{Case, Expect};
 use include_dir::{include_dir, Dir};
 use serde_json::{json, Map, Value};
 use std::path::{Component, Path, PathBuf};
@@ -210,7 +210,7 @@ impl Suite {
         }
         r.insert("id".into(), json!(format!("{}/{id}", self.name)));
         r.insert("suite".into(), json!(self.name));
-        r.insert("label".into(), json!(if expect == "none" { "no_tool" } else if expect == "either" { "no_target" } else { "needs_tool" }));
+        r.insert("label".into(), json!(serde_json::from_value::<Expect>(expect).map_err(|e| wrong(&format!("expect: {e}")))?.label()));
         r.insert("tools".into(), own);
         r.insert("question".into(), question);
         r.insert("messages".into(), Value::Array(messages));
