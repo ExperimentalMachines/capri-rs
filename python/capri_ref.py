@@ -162,7 +162,7 @@ def main(argv=None):
             raise ValueError("expected a JSON object")
     except ValueError as e:
         sys.exit(f"capri_ref: --template-kwargs {a.template_kwargs!r}: {e}")
-    try:
+    try:  # read as UTF-8 whatever the locale says; cli.main's Path.read_text follows the locale
         template = open(a.template, encoding="utf-8").read() if a.template else None
     except OSError as e:
         sys.exit(f"capri_ref: --template: {e}")

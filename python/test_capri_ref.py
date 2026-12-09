@@ -219,7 +219,7 @@ def free_run(ref, prompt, max_new):
     """What the random model writes when nothing stops it, and a stop word it never reaches in those tokens."""
     g = {"pieces": []}
     for _ in range(max_new + 1):
-        unused = next(w for w in WORDS if w not in g["pieces"])
+        unused = next(w for w in WORDS[1:] if w not in g["pieces"])  # not <unk>: no token_id finds it
         g = ref.ok(**generate(ref, prompt, max_new, stop_strings=[unused]))
         if not g["stopped"]:
             return g, unused
@@ -239,7 +239,7 @@ def test_generation_shape(tiny):
         again = ref.ok(**generate(ref, prompt, stop_strings=[unused]))
         assert {**again, "seconds": 0} == {**g, "seconds": 0}
         # A stop token ends the reply, is the last piece, and is left out of the text.
-        stop = g["pieces"][2]
+        stop = next(p for p in g["pieces"][2:] + g["pieces"] if p != "<unk>")
         cut = g["pieces"].index(stop)
         s = ref.ok(**generate(ref, prompt, stop_strings=["<|eot_id|>", stop, None, ""]))
         assert s["pieces"] == g["pieces"][:cut + 1] and s["stopped"] is True and s["text"] == " ".join(g["pieces"][:cut])
@@ -263,12 +263,12 @@ def test_rows_match_cli_run_engine_over_engines_hf(tiny):
     thinking = cli.render(tok, None, Q, {"suffix": " <think>"})
     with Ref(tiny) as ref:
         free, unused = free_run(ref, plain, 12)
-        free = free["pieces"]
+        free = [p for p in free["pieces"] if p != "<unk>"]
         runs = [(prompt, max_new, call_token, stop_strings)
                 for prompt in (plain, thinking, "w1", "what is the weather in paris today <think> w2 </think> w3")
                 for max_new in (1, 12)
                 for call_token in ("<tool_call>", None, "<|tool_call_start|>", "w3")
-                for stop_strings in (stops, [unused], [free[0]], [*stops, free[3]], ["</think>", free[-1], None])]
+                for stop_strings in (stops, [unused], [free[0]], [*stops, free[len(free) // 2]], ["</think>", free[-1], None])]
         made = [ref.ok(**generate(ref, *run)) for run in runs]
     mine = py_rows((Q, prompt, g) for (prompt, *_), g in zip(runs, made))
     for (prompt, max_new, call_token, stop_strings), m in zip(runs, mine):
@@ -294,5 +294,6 @@ def test_real_reference_prompts_match_py_prompts():
 @slow
 @needs_capri
 def test_real_reference_rows_match_cli_run_engine():
-    out = check("generate", "--suite", "search", "--suite", "openweights", "--limit", "40", "--first", "1", "--max-tokens", "1024")
+    """One reply that stops and one cut off at 128 tokens; the model is loaded twice, one copy after the other."""
+    out = check("generate", "--suite", "search", "--suite", "openweights", "--limit", "40", "--first", "1", "--max-tokens", "128")
     assert "in every field but seconds   2 of 2 " in out, out
