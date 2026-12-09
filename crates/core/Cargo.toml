@@ -14,3 +14,7 @@ include_dir = "0.7"
 jsonschema = { version = "0.65", default-features = false }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 num-bigint = "0.4"
+regex = "1.13.2"
+unicode-ident = "1.0.27"
+unicode-normalization = "0.1.26"
+unicode_names2 = "4.0.0"

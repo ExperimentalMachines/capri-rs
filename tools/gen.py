@@ -82,6 +82,74 @@ def damage(rng, s, pool):
     return s[:i] + rng.choice(pool)[: rng.randrange(80)] + s[i:]
 
 
+# Pythonic bodies beyond what damage to the saved replies reaches: `_pythonic` takes any one
+# Python expression, so these walk the expression grammar and then break it a little.
+NAMES = ["f", "web_search", "math.sqrt", "a.b.c", "x", "東京", "ｆ", "é", "_", "match", "type", "set", "print", "__debug__"]
+NUMBERS = ["0", "1", "-1", "+2", "1_000", "0x1f", "0o17", "0b1_0", "00", "1.5", "1.", ".5", "1e3", "1e-7", "1E+16", "1e999", "-0.0", "0e0",
+           "09.5", "1_0.0_1", "10j", "1.5J", "123456789012345678", "9223372036854775807", "-9223372036854775808", "18446744073709551615",
+           "4e-324", "1e22", "1e16", "1e15", "0.0001", "0.00001", "123456789.125", "5e-324", "1.7976931348623157e308", "0.1", "2.5e-5"]
+Q3 = "'" * 3
+STRINGS = ['"x"', "'x'", '"Manila weather"', "'a' 'b'", '"a" "b" \'c\'', "u'x'", "r'\\n'", "R'\\d'", Q3 + "x\ny" + Q3, '"""q"""', "'it\\'s'", '"it\'s"',
+           "'say \"hi\"'", "'\\x41\\101\\u00e9\\n\\t\\\\'", "'\\N{DIGIT ONE}'", "'\\N{LINE FEED}'", "'\\N{nope}'", "'\\x4'", "'\\d'", "'\\0'", "'東京'",
+           "'é\\u200b\\x7f'", "''", '""', "b'x'", "rb'\\x'", "Br'y'", "b'a' b'b'", "f'x'", "f'{x}'", "f'{x!r:>{w}}'", "f'{x=}'", "F'{{}}'",
+           "rf'{x}\\n'", "f'a' 'b'", "'a' f'{b}'", "f'{x:{y}}'", "f'{\"k\"}'", "f'{x}", "f'}'", "f'{}'", "f'{x!z}'", "f'{lambda: 0}'",
+           "f'{(lambda: 0)}'", "f'{x, y}'", "f'{x:=5}'", "f'{ {1: 2}[1] }'", "f" + Q3 + "{\nx\n}" + Q3, "'x", '"x', Q3 + "x", "ur'x'", "bf'x'", "'a' b'b'"]
+ATOMS = ["None", "True", "False", "...", "()", "[]", "{}", "set()", "(1,)", "(1, 2)", "[1, 'a', None]", "{'k': 1}", "{1, 2}", "{1: 'a', 1.0: 'b', True: 'c'}",
+         "{'a': 1, 'a': 2}", "{None: 1, 2: 3, 1.5: 4, 'null': 5}", "{-1: 1, +2: 2}", "{(1, 2): 3}", "{[1]: 2}", "{**{'a': 1}}", "{1e16: 1, 1e-5: 2, -0.0: 3}",
+         "[*a]", "(yield)", "(yield x)", "(yield from x)", "(x := 1)", "(x for x in y)", "[x for x in y if z]", "{x: y for x, y in z}", "{x async for x in y}",
+         "lambda: 0", "lambda x, /, y=1, *a, k, **kw: x", "lambda *, k: k", "lambda *: 0", "lambda x=1, y: 0", "x if y else z", "not x", "await x",
+         "x[1:2, ::3]", "x[*a]", "x[a:=1]", "x[:]", "a < b <= c != d is not e not in f", "a or b and not c", "-x ** -y", "(a, b)[0]", "1 .real", "1.5.real",
+         "0x1f.x", "True.x", "'s'.join", "f().g", "f[0].g", "(lambda: 0).g", "(a + b).g", "[1, 2].g", "{1: 2}.g", "(a if b else c).g", "(not a).g", "(-a).g",
+         "(a, b).g", "(x for x in y).g", "f'{x}'.g", "b'x'.g", "10j.g", "1e999.g", "....g", "(yield).g", "(await a).g", "(a := 1).g", "a[1:2].g", "a[b, c].g",
+         "f(*a, b=1, **c).g", "f(x for x in y).g", "(a ** b).g", "(a < b).g", "(a or b).g", "[x for x in y].g", "{**a}.g", "(*a,).g", "'it\\'s'.g", "'\\n\\x00é'.g"]
+GLUE = [" ", "", ", ", " + ", " - ", " * ", " ** ", " // ", " @ ", " | ", " & ", " ^ ", " << ", " == ", " != ", " < ", " >= ", " <> ", " and ", " or ", " in ",
+        " not in ", " is ", " is not ", " if ", " else ", " for ", " := ", "=", ": ", ".", "\n", " \\\n", " # c\n", ";", "\t", "\x0c", "\r\n", "!", "->", "~", "*", "**"]
+KEYS = ["a", "query", "n", "é", "ｋ", "null", "match", "lambda", "None", "a.b", "1"]
+
+
+def python_value(rng, depth=0):
+    k = rng.randrange(12 if depth < 3 else 6)
+    if k < 2:
+        return rng.choice(NUMBERS)
+    if k < 4:
+        return rng.choice(STRINGS)
+    if k < 6:
+        return rng.choice(ATOMS)
+    if k == 6:
+        return rng.choice(NAMES)
+    items = [python_value(rng, depth + 1) for _ in range(rng.randrange(4))]
+    if k == 7:
+        return "[" + ", ".join(items) + rng.choice(["]", ",]"])
+    if k == 8:
+        return "(" + ", ".join(items) + rng.choice([")", ",)"])
+    if k == 9:
+        return "{" + ", ".join(f"{python_value(rng, depth + 1)}: {i}" for i in items) + "}"
+    if k == 10:
+        return rng.choice(["-", "+", "~", "not ", "- -", "*", "**"]) + python_value(rng, depth + 1)
+    return python_value(rng, depth + 1) + rng.choice(GLUE) + python_value(rng, depth + 1)
+
+
+def python_call(rng):
+    k = rng.randrange(10)
+    if k == 0:
+        return python_value(rng)
+    args = [f"{rng.choice(KEYS)}={python_value(rng)}" for _ in range(rng.randrange(4))]
+    if k == 1:
+        args.insert(rng.randrange(len(args) + 1), rng.choice([python_value(rng), "*a", "**k", "**{'a': 1}", "**{}", "x for x in y", ""]))
+    name = rng.choice(NAMES) if k < 8 else rng.choice(ATOMS + NUMBERS + STRINGS) + rng.choice([".g", " .g", ".g.h", "", "()", "[0].g"])
+    return f"{name}({', '.join(args)}{rng.choice(['', '', ',', ' '])})"
+
+
+def python_body(rng):
+    calls = [python_call(rng) for _ in range(rng.randrange(1, 4))]
+    body = rng.choice(["[%s]", "[%s]", "%s", "(%s)", "[%s,]", " [ %s ] ", "%s,", "[%s] # c", "# c\n[%s]", "\n[%s]\n", "[\n%s\n]", "{%s}", "[[%s]]"]) % ", ".join(calls)
+    for _ in range(rng.choice([0, 0, 0, 1, 1, 2])):
+        i, j = sorted((rng.randrange(len(body) + 1), rng.randrange(len(body) + 1)))
+        j = min(j, i + 6)
+        body = rng.choice([body[:i] + body[j:], body[:i] + rng.choice(GLUE + NUMBERS + STRINGS + ATOMS + SPLICE) + body[i:], body[:i] + body[i:j] * 2 + body[j:]])
+    return body
+
+
 def gen_parse(rng, n):
     seeds = sorted({r[k] for _, r in rows() for k in ("reply", "raw") if r.get(k)} | set(FORMATS))
     for s in seeds:
@@ -92,6 +160,9 @@ def gen_parse(rng, n):
         for _ in range(rng.randrange(1, 4)):
             s = damage(rng, s, marked)
         yield "parse", [s]
+    for _ in range(n // 2):
+        s = "<|tool_call_start|>" + python_body(rng) + "<|tool_call_end|>"
+        yield "parse", [rng.choice(["", "", "Checking. "]) + s + rng.choice(["", "", s, "<|tool_call_start|>"])]
 
 
 def gen_text(rng, n):
