@@ -1,0 +1,6 @@
+ts	phase	decision	why	evidence	result
+2026-12-09T13:44:11Z	frame	kept the Python capri as the reference and froze its reports on the four saved runs	the port is checked against output, not against a reading of the code	tests/golden, tools/make_golden.py	4 runs frozen
+2026-12-09T13:44:11Z	frame	compare report.md as bytes and report.json as values	Python writes 1e-07 and Rust 1e-7 for the same number	tools/diff.py	open
+2026-12-09T13:44:11Z	frame	built one differential tool for every pure function	each module can be checked alone, on inputs it has not seen	tools/gen.py, tools/diff.py, capri eval	stubs panic as expected
+2026-12-09T13:44:11Z	frame	suite data is compiled into the binary	a named suite then needs no data path at run time	crates/core/Cargo.toml include_dir	open
+2026-12-09T13:44:11Z	frame	used a differential property test in place of STITCH++	Docker is not running on this machine	tools/gen.py	open

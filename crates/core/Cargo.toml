@@ -1,0 +1,12 @@
+[package]
+name = "capri-core"
+description = "Suites, call parsing, grading and the report: everything capri does that is not running a model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+include_dir = "0.7"

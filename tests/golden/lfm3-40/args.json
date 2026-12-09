@@ -1,0 +1,12 @@
+[
+ "--suite",
+ "search",
+ "--limit",
+ "40",
+ "--rows",
+ "reference=rows/reference.jsonl",
+ "--rows",
+ "LFM3-1.7B-Q4_K_M.gguf=rows/LFM3-1.7B-Q4_K_M.gguf.jsonl",
+ "--rows",
+ "lfm_3_1_7b_xnnpack_8da4w.pte=rows/lfm_3_1_7b_xnnpack_8da4w.pte.jsonl"
+]

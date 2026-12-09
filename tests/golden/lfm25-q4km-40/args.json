@@ -1,0 +1,10 @@
+[
+ "--suite",
+ "search",
+ "--limit",
+ "40",
+ "--rows",
+ "reference=rows/reference.jsonl",
+ "--rows",
+ "LFM2.5-1.2B-Instruct-Q4_K_M.gguf=rows/LFM2.5-1.2B-Instruct-Q4_K_M.gguf.jsonl"
+]

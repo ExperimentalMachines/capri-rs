@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Run the Rust build against the Python capri and say where they differ.
+
+    tools/diff.py eval INPUT.jsonl      the same `{"fn", "args"}` lines through both
+    tools/diff.py golden                `capri report` on every tests/golden/<run> against its saved Python report
+    tools/diff.py reports DIR_A DIR_B   two report folders
+
+A report matches when report.md is the same bytes and report.json is the same values (numbers
+compared as numbers: Python writes 1e-07 and Rust 1e-7). Exit status 1 when anything differs.
+"""
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = os.environ.get("CAPRI_BIN") or str(ROOT / "target" / "debug" / "capri")
+PYTHON = os.environ.get("CAPRI_PYTHON") or sys.executable
+
+
+def same(a, b):
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    return type(a) is type(b) and a == b
+
+
+def where(a, b, path="$"):
+    """The first place two values differ."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(a.keys() | b.keys()):
+            if k not in a or k not in b:
+                return f"{path}.{k}: only in {'python' if k in a else 'rust'}"
+            if not same(a[k], b[k]):
+                return where(a[k], b[k], f"{path}.{k}")
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        for i, (x, y) in enumerate(zip(a, b)):
+            if not same(x, y):
+                return where(x, y, f"{path}[{i}]")
+    return f"{path}: python {json.dumps(a, ensure_ascii=False)[:300]} | rust {json.dumps(b, ensure_ascii=False)[:300]}"
+
+
+def cmd_eval(path, show=15):
+    text = Path(path).read_bytes()
+    py = subprocess.run([PYTHON, str(ROOT / "tools" / "py_eval.py")], input=text, capture_output=True, check=True).stdout.decode().splitlines()
+    rs = subprocess.run([BIN, "eval"], input=text, capture_output=True, check=True).stdout.decode().splitlines()
+    requests = [l for l in text.decode().splitlines() if l.strip()]
+    if not len(requests) == len(py) == len(rs):
+        sys.exit(f"{len(requests)} requests, {len(py)} python answers, {len(rs)} rust answers")
+    counts, bad = {}, []
+    for req, p, r in zip(requests, py, rs):
+        fn = json.loads(req)["fn"]
+        p, r = json.loads(p), json.loads(r)
+        if "error" in p:
+            kind = "python_raised"  # nothing to match: Python has no answer for this input
+        elif "ok" in r and same(p["ok"], r["ok"]):
+            kind = "same"
+        else:
+            kind = "differ"
+            bad.append((req, p, r))
+        counts.setdefault(fn, {}).setdefault(kind, 0)
+        counts[fn][kind] += 1
+    for fn, c in sorted(counts.items()):
+        print(f"{fn:12s} same {c.get('same', 0):6d}  differ {c.get('differ', 0):6d}  python raised {c.get('python_raised', 0):6d}")
+    for req, p, r in bad[:show]:
+        print("\nDIFFER", req[:600])
+        print("  ", where(p.get("ok"), r.get("ok")) if "ok" in r else f"rust error: {r['error']} | python {json.dumps(p['ok'], ensure_ascii=False)[:300]}")
+    return not bad
+
+
+def cmd_reports(a, b):
+    a, b = Path(a), Path(b)
+    md = (a / "report.md").read_bytes() == (b / "report.md").read_bytes()
+    ja, jb = json.loads((a / "report.json").read_text()), json.loads((b / "report.json").read_text())
+    js = same(ja, jb)
+    print(f"{a.name:16s} report.md {'same bytes' if md else 'DIFFERS'}   report.json {'same values' if js else 'DIFFERS at ' + where(ja, jb)}")
+    if not md:
+        la, lb = (a / "report.md").read_text().splitlines(), (b / "report.md").read_text().splitlines()
+        for i, (x, y) in enumerate(zip(la, lb)):
+            if x != y:
+                print(f"   line {i + 1}\n   python: {x[:300]}\n   rust:   {y[:300]}")
+                break
+        else:
+            print(f"   {len(la)} lines against {len(lb)}")
+    return md and js
+
+
+def cmd_golden():
+    ok = True
+    for run in sorted(p for p in (ROOT / "tests" / "golden").iterdir() if (p / "args.json").exists()):
+        args = json.loads((run / "args.json").read_text())
+        args = [str(run / a) if a.startswith("rows/") else a.replace("=rows/", f"={run}/rows/") for a in args]
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / run.name
+            p = subprocess.run([BIN, "report", *args, "--out", str(out)], capture_output=True, text=True)
+            if p.returncode != 0:
+                print(f"{run.name:16s} capri report failed: {p.stderr.strip()[-300:]}")
+                ok = False
+            else:
+                ok = cmd_reports(run, out) and ok
+    return ok
+
+
+if __name__ == "__main__":
+    commands = {"eval": cmd_eval, "golden": cmd_golden, "reports": cmd_reports}
+    if len(sys.argv) < 2 or sys.argv[1] not in commands:
+        sys.exit(__doc__)
+    sys.exit(0 if commands[sys.argv[1]](*sys.argv[2:]) else 1)

@@ -1,0 +1,6 @@
+[
+ "--suite",
+ "search",
+ "--phone",
+ "rows/LFM3-1.7B-8da4w-gptq-4k.pte.jsonl"
+]
