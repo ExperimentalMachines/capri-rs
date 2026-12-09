@@ -2,57 +2,48 @@
 //!
 //! - Hermes / Qwen3: `<tool_call>{"name": "f", "arguments": {...}}</tool_call>`
 //! - LFM2 / LFM2.5 pythonic: `<|tool_call_start|>[f(a=1, b="x")]<|tool_call_end|>`
-//! - Qwen3.5 / LFM3 XML parameters: `<tool_call><function=f><parameter=a>1</parameter></function></tool_call>`
-//! - Gemma 4: `<|tool_call>call:f{a:1,b:<|"|>x<|"|>}<tool_call|>` (bare keys, strings in `<|"|>`)
+//! - Qwen3.5 / LFM3 XML parameters:
+//!   `<tool_call><function=f><parameter=a>1</parameter></function></tool_call>`
+//! - Gemma 4: `<|tool_call>call:f{a:1,b:<|"|>x<|"|>}<tool_call|>`
 //!
-//! Named formats only. A call that was started and could not be read is counted as unread, not
-//! silently dropped or silently accepted.
+//! Named formats only: a call that was started and could not be read is counted by [`unread`],
+//! never guessed at.
 //!
-//! # Where this parts from Python
+//! # How the pythonic body is read
 //!
-//! Python has no answer where it raises (`tools/py_eval.py` says `python raised`). The rule here
-//! is one rule: **a call whose name or arguments Python could not write as JSON is one unread
-//! call**, and the rest of the reply is read as usual. That covers, in the pythonic format, a set,
-//! bytes, a complex number, `...`, an infinite float, a dict key that is not a string, number,
-//! bool or None, and an integer of more than 4300 digits; and in the JSON formats `NaN`,
-//! `Infinity`, an out-of-range float and an integer of more than 4300 digits. Each place that
-//! decides says so. The other divergences:
+//! Python reads it with `ast.parse(body, mode="eval")`, names the call with `ast.unparse` and reads
+//! the values with `ast.literal_eval`. The module `py` below is a hand-written reader of the Python
+//! 3.13 expression grammar (tokens, f-strings, the tree, `unparse`, `literal_eval`), because the
+//! count of unread calls depends on exactly which damaged bodies CPython still accepts, and the
+//! name on exactly what `ast.unparse` prints. `tools/gen.py parse` holds the inputs that compare it
+//! with CPython.
 //!
-//! - A lone surrogate (`"\ud800"`) is a string in Python and cannot be one in Rust: the pythonic
-//!   call that holds it is unread, and a JSON body that holds it does not decode.
-//! - An integer outside `i64`/`u64` is exact in Python. Here it is whatever `serde_json` makes of
-//!   its digits: exact when the workspace turns on `arbitrary_precision`, a float otherwise.
-//! - Nesting: Python reads brackets 200 deep and this does too, but expressions nested more than
-//!   [`py::NEST`] deep without brackets, or chaining more than [`py::CHAIN`] operators and
-//!   trailers, are a syntax error here (Python parses some of them and runs out of stack on the
-//!   rest). JSON nested more than [`json::DEPTH`] deep does not decode.
-//! - `\N{...}`, identifiers and `repr` use the Unicode tables of the `unicode_names2`,
-//!   `unicode-ident` and `regex` crates, not the ones in the Python that ran the reference.
-//! - Gemma 4: a NUL-delimited number in the reply (`\0` digits `\0`) is replaced as Python
-//!   replaces it only when its digits are ASCII.
+//! # Where this differs from Python
+//!
+//! Python has no answer (it raises) when a call's arguments hold a value JSON cannot: a set,
+//! bytes, a complex number, `...`, infinity or NaN, a dict key that is a tuple, a string with a
+//! lone surrogate (`'\ud800'`). Here such a call is one unread call, and the other calls in the
+//! reply are still read. The same holds for the other two formats when `json.loads` gives Python
+//! `NaN` or `Infinity` inside the arguments.
+//!
+//! An integer outside `i64`/`u64` is kept exactly by Python and is the nearest `f64` here, in all
+//! three formats, because `serde_json::Value` holds nothing wider.
+//!
+//! Limits that keep the reader off the end of the stack, each read as "not Python" (one unread
+//! call) where CPython would go on: 200 nested unary operators, `**`, `lambda` or `if`/`else`
+//! (CPython stops near its parser stack of 6000 frames); 500 chained binary operators or 500
+//! chained `.a`, `(...)`, `[...]` on one name; JSON nested deeper than 200 (CPython stops at its
+//! recursion limit). Brackets stop at 200 in both.
+//!
+//! Unicode tables come from crates on a newer Unicode than CPython 3.13 (15.1), so a character
+//! assigned since then can be an identifier, printable or a `\N{...}` name here and not there.
+//! `\0<digits>\0` inside a Gemma 4 body is read with ASCII digits only.
 use crate::model::Call;
-use regex::Regex;
+use indexmap::IndexMap;
 use serde_json::{Map, Number, Value};
-use std::sync::LazyLock;
 
 /// The token a call opens with, per format.
 pub const CALL_OPENERS: [&str; 3] = ["<|tool_call_start|>", "<tool_call>", "<|tool_call>"];
-
-/// What Python's `\s` and `str.strip()` call whitespace, as the inside of a character class.
-/// Rust's `char::is_whitespace` leaves out U+001C..U+001F.
-const SPACE: &str = r"\t-\r\x1c-\x20\x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}";
-
-fn pattern(p: &str) -> Regex {
-    Regex::new(&p.replace("SPACE", SPACE)).expect("a fixed pattern")
-}
-
-static FUNCTION: LazyLock<Regex> = LazyLock::new(|| pattern(r"<function=([^>SPACE]+)[SPACE]*>"));
-static PARAMETER: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?s)<parameter=([^>SPACE]+)[SPACE]*>(.*?)</parameter>"));
-/// Python's `\w` is a letter or a number in any script, or `_`.
-static BARE_KEY: LazyLock<Regex> = LazyLock::new(|| pattern(r"([{,][SPACE]*)([A-Za-z_][\p{L}\p{N}_.\-]*)[SPACE]*:"));
-static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| pattern(r"\x00([0-9]+)\x00"));
-/// What `str.isprintable()` rejects, but for the space.
-static UNPRINTABLE: LazyLock<Regex> = LazyLock::new(|| pattern(r"[\p{C}\p{Z}]"));
 
 /// Every readable call in `text`.
 pub fn parse_calls(text: &str) -> Vec<Call> {
@@ -64,59 +55,74 @@ pub fn unread(text: &str) -> usize {
     read(text).1
 }
 
-/// The readable calls and the count of unread ones, in one pass.
-pub fn read(text: &str) -> (Vec<Call>, usize) {
-    let (mut calls, mut bad) = (Vec::new(), 0);
-    pythonic(text, &mut calls, &mut bad);
-    tagged(text, &mut calls, &mut bad);
-    gemma4(text, &mut calls, &mut bad);
-    (calls, bad)
-}
-
 /// Whether the reply opened a call at all, readable or not.
 pub fn started(text: &str) -> bool {
     CALL_OPENERS.iter().any(|o| text.contains(o))
 }
 
-fn is_space(c: char) -> bool {
-    matches!(c, '\t'..='\r' | '\x1c'..=' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
+/// The one pass both answers come from: the calls, and how many were started and not read.
+fn read(text: &str) -> (Vec<Call>, usize) {
+    let mut calls = Vec::new();
+    let mut bad = 0;
+    for reader in [pythonic, tagged, gemma4] {
+        reader(text, &mut calls, &mut bad);
+    }
+    (calls, bad)
 }
 
-fn strip(s: &str) -> &str {
-    s.trim_matches(is_space)
-}
-
-/// What `re.findall(open + "(.*?)" + close, text, re.S)` returns: each body between an opener and
-/// the first closer after it.
-fn blocks<'a>(text: &'a str, open: &str, close: &str) -> Vec<&'a str> {
-    let (mut found, mut at) = (Vec::new(), 0);
+/// `re.findall(open + "(.*?)" + close, text, re.S)`, and how many `open` never closed.
+fn blocks<'a>(text: &'a str, open: &str, close: &str) -> (Vec<&'a str>, usize) {
+    let mut bodies = Vec::new();
+    let mut at = 0;
     while let Some(i) = text[at..].find(open) {
         let start = at + i + open.len();
         let Some(len) = text[start..].find(close) else { break };
-        found.push(&text[start..start + len]);
+        bodies.push(&text[start..start + len]);
         at = start + len + close.len();
     }
-    found
+    let opened = text.matches(open).count();
+    let closed = bodies.len();
+    (bodies, opened - closed)
 }
 
-/// The bodies, and how many openers never closed.
-fn opened<'a>(text: &'a str, open: &str, close: &str, bad: &mut usize) -> Vec<&'a str> {
-    let found = blocks(text, open, close);
-    *bad += text.matches(open).count() - found.len();
-    found
+/// `str.isspace()`, which is also `\s` in a Python `str` pattern. Wider than `char::is_whitespace`
+/// by the four separators U+001C..U+001F.
+fn py_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | '\x1c'..='\x1f' | ' ' | '\u{85}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}')
+}
+
+/// `str.strip()`.
+fn py_strip(s: &str) -> &str {
+    s.trim_matches(py_space)
+}
+
+/// `\w` in a Python `str` pattern: a letter or a number in any script, or `_`.
+fn py_word(c: char) -> bool {
+    use unicode_general_category::{get_general_category as category, GeneralCategory as G};
+    c == '_'
+        || c.is_ascii_alphanumeric()
+        || (!c.is_ascii()
+            && matches!(
+                category(c),
+                G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter | G::DecimalNumber | G::LetterNumber | G::OtherNumber
+            ))
 }
 
 fn pythonic(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
-    for body in opened(text, "<|tool_call_start|>", "<|tool_call_end|>", bad) {
-        let Some(tree) = py::parse(strip(body)) else {
+    let (bodies, never_closed) = blocks(text, "<|tool_call_start|>", "<|tool_call_end|>");
+    *bad += never_closed;
+    for body in bodies {
+        let Ok(tree) = py::parse(py_strip(body)) else {
             *bad += 1;
             continue;
         };
         let nodes = match tree {
-            py::E::List(nodes) | py::E::Tuple(nodes) => nodes,
-            node => vec![node],
+            py::Expr::List(elts) | py::Expr::Tuple(elts) => elts,
+            other => vec![other],
         };
-        *bad += usize::from(nodes.is_empty());
+        if nodes.is_empty() {
+            *bad += 1;
+        }
         for node in &nodes {
             match py::call(node) {
                 Some(call) => calls.push(call),
@@ -127,1694 +133,1955 @@ fn pythonic(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
 }
 
 fn tagged(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
-    for body in opened(text, "<tool_call>", "</tool_call>", bad) {
-        let body = strip(body);
-        let call = match FUNCTION.captures(body) {
-            Some(function) => PARAMETER
-                .captures_iter(body)
-                .map(|p| Some((p[1].to_string(), xml_value(strip(&p[2]))?)))
-                .collect::<Option<Map<String, Value>>>()
-                .map(|arguments| Call { name: function[1].to_string(), arguments }),
-            None => json::loads(body).and_then(|object| hermes(&object)),
-        };
-        match call {
+    let (bodies, never_closed) = blocks(text, "<tool_call>", "</tool_call>");
+    *bad += never_closed;
+    for body in bodies {
+        match tagged_call(py_strip(body)) {
             Some(call) => calls.push(call),
             None => *bad += 1,
         }
     }
 }
 
-/// `{"name": str, "arguments" | "parameters": {...}}`; some models double-encode the arguments.
-fn hermes(object: &json::J) -> Option<Call> {
-    let json::J::Str(name) = object.get("name")? else { return None };
-    let decoded;
-    let arguments = match object.get("arguments").or_else(|| object.get("parameters")) {
-        None => return Some(Call { name: name.clone(), arguments: Map::new() }),
-        Some(json::J::Str(encoded)) => {
-            decoded = json::loads(encoded)?;
-            &decoded
+/// One `<tool_call>` body: XML parameters when it names a `<function=...>`, else a JSON object.
+///
+/// Python always reads the XML form as a call. Here it is unread when a parameter's JSON value
+/// cannot be held (`[NaN]`), which is where Python raises.
+fn tagged_call(body: &str) -> Option<Call> {
+    if let Some(name) = function_name(body) {
+        let mut arguments = Map::new();
+        for (key, raw) in parameters(body) {
+            arguments.insert(key.to_string(), xml_value(py_strip(raw))?);
         }
-        Some(arguments) => arguments,
-    };
-    match (arguments, arguments.to_value()?) {
-        (json::J::Obj(_), Value::Object(arguments)) => Some(Call { name: name.clone(), arguments }),
-        _ => None,
+        return Some(Call { name: name.to_string(), arguments });
     }
+    let json::J::Obj(obj) = json::loads(body).ok()? else { return None };
+    let json::J::Str(name) = obj.get("name")? else { return None };
+    let arguments = match obj.get("arguments").or_else(|| obj.get("parameters")) {
+        None => IndexMap::new(),
+        Some(json::J::Obj(args)) => args.clone(),
+        // Some models double-encode the arguments.
+        Some(json::J::Str(encoded)) => match json::loads(encoded).ok()? {
+            json::J::Obj(args) => args,
+            _ => return None,
+        },
+        Some(_) => return None,
+    };
+    Some(Call { name: name.clone(), arguments: json::object(arguments)? })
 }
 
-/// XML parameters are strings unless the template wrote JSON (numbers, lists, objects). None
-/// where Python reads a value JSON cannot hold (`[NaN]`): the call is unread.
+/// The name after `tag` when the text there reads `tag([^>\s]+)\s*>`, and where the `>` ends.
+fn tag_name<'a>(text: &'a str, tag: &str) -> Option<(&'a str, usize)> {
+    let rest = text.strip_prefix(tag)?;
+    let name_len = rest.find(|c: char| c == '>' || py_space(c)).unwrap_or(rest.len());
+    let after = rest[name_len..].trim_start_matches(py_space);
+    (name_len > 0 && after.starts_with('>')).then(|| (&rest[..name_len], text.len() - after.len() + 1))
+}
+
+/// `re.search(r"<function=([^>\s]+)\s*>", body).group(1)`.
+fn function_name(body: &str) -> Option<&str> {
+    body.match_indices("<function=").find_map(|(i, _)| tag_name(&body[i..], "<function=")).map(|(name, _)| name)
+}
+
+/// `re.findall(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", body, re.S)`.
+fn parameters(body: &str) -> Vec<(&str, &str)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(i) = body[at..].find("<parameter=") {
+        let start = at + i;
+        let Some((name, head)) = tag_name(&body[start..], "<parameter=") else {
+            at = start + 1;
+            continue;
+        };
+        let value = start + head;
+        let Some(len) = body[value..].find("</parameter>") else { break };
+        found.push((name, &body[value..value + len]));
+        at = value + len + "</parameter>".len();
+    }
+    found
+}
+
+/// XML parameters are strings unless the template wrote JSON (numbers, lists, objects).
+/// `None` when the JSON holds a value `serde_json` cannot (Python raises there).
 fn xml_value(raw: &str) -> Option<Value> {
     let number = || {
         let digits = raw.strip_prefix('-').unwrap_or(raw);
         let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
         [whole, fraction].iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
     };
-    if raw.is_empty() || raw.starts_with(['[', '{']) || matches!(raw, "true" | "false" | "null") || number() {
-        if let Some(value) = json::loads(raw) {
-            return value.to_value();
+    if raw.is_empty() || raw.starts_with(['[', '{']) || ["true", "false", "null"].contains(&raw) || number() {
+        if let Ok(value) = json::loads(raw) {
+            return json::value(value);
         }
     }
     Some(Value::String(raw.to_string()))
 }
 
 fn gemma4(text: &str, calls: &mut Vec<Call>, bad: &mut usize) {
-    for inner in opened(text, "<|tool_call>", "<tool_call|>", bad) {
-        match gemma4_call(inner) {
+    // One call per <|tool_call>...<tool_call|>, so the greedy body stops at its own end.
+    let (chunks, never_closed) = blocks(text, "<|tool_call>", "<tool_call|>");
+    *bad += never_closed;
+    for chunk in chunks {
+        match gemma4_call(chunk) {
             Some(call) => calls.push(call),
             None => *bad += 1,
         }
     }
 }
 
-/// `call:NAME{BODY}`: strings out first (as `\0n\0`, which no key pattern matches), then quote
-/// the bare keys, then JSON.
-fn gemma4_call(inner: &str) -> Option<Call> {
-    let rest = inner.strip_prefix("call:")?;
-    let brace = rest.find(|c: char| c == '{' || is_space(c)).filter(|&i| i > 0 && rest[i..].starts_with('{'))?;
-    let body = rest[brace + 1..].strip_suffix('}')?;
-    let body = format!("{{{body}}}");
-    let (mut strings, mut masked, mut at) = (Vec::new(), String::new(), 0);
+/// What sits between `<|tool_call>` and `<tool_call|>`: `call:([^{\s]+)\{(.*)\}`.
+fn gemma4_call(chunk: &str) -> Option<Call> {
+    let rest = chunk.strip_prefix("call:")?;
+    let name_len = rest.find(|c: char| c == '{' || py_space(c)).unwrap_or(rest.len());
+    let body = &rest[name_len..];
+    if name_len == 0 || !body.starts_with('{') || !body.ends_with('}') || body.len() < 2 {
+        return None;
+    }
+    // Strings out first (as \0n\0, which no key pattern matches), then quote the bare keys, then JSON.
     const QUOTE: &str = "<|\"|>";
+    let mut strings = Vec::new();
+    let mut stripped = String::new();
+    let mut at = 0;
     while let Some(i) = body[at..].find(QUOTE) {
         let start = at + i + QUOTE.len();
         let Some(len) = body[start..].find(QUOTE) else { break };
-        masked += &body[at..at + i];
-        masked += &format!("\0{}\0", strings.len());
+        stripped.push_str(&body[at..at + i]);
+        stripped.push_str(&format!("\0{}\0", strings.len()));
         strings.push(&body[start..start + len]);
         at = start + len + QUOTE.len();
     }
-    masked += &body[at..];
-    let keyed = BARE_KEY.replace_all(&masked, "${1}\"${2}\":");
-    let (mut json, mut at) = (String::new(), 0);
-    for m in PLACEHOLDER.captures_iter(&keyed) {
-        let whole = m.get(0).expect("group 0");
-        json += &keyed[at..whole.start()];
-        // Python raises IndexError on a number that names no string: unread.
-        let string = m[1].parse::<usize>().ok().and_then(|n| strings.get(n))?;
-        json += &Value::String(string.to_string()).to_string();
-        at = whole.end();
-    }
-    json += &keyed[at..];
-    match json::loads(&json)?.to_value()? {
-        Value::Object(arguments) => Some(Call { name: rest[..brace].to_string(), arguments }),
-        _ => None,
-    }
+    stripped.push_str(&body[at..]);
+    let quoted = quote_bare_keys(&stripped);
+    let json::J::Obj(args) = json::loads(&restore_strings(&quoted, &strings)?).ok()? else { return None };
+    Some(Call { name: rest[..name_len].to_string(), arguments: json::object(args)? })
 }
 
-/// `repr(float)`: the shortest digits that round-trip, as `1.0`, `0.0001`, `1e-05`, `1e+16`.
-fn float_repr(x: f64) -> String {
-    if !x.is_finite() {
-        return if x.is_nan() { "nan" } else if x > 0.0 { "inf" } else { "-inf" }.to_string();
+/// `re.sub(r"([{,]\s*)([A-Za-z_][\w.\-]*)\s*:", r'\1"\2":', body)`.
+fn quote_bare_keys(body: &str) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let run = |from: usize, keep: &dyn Fn(char) -> bool| from + chars[from..].iter().take_while(|c| keep(**c)).count();
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut i = 0;
+    while i < chars.len() {
+        if matches!(chars[i], '{' | ',') {
+            let key = run(i + 1, &py_space);
+            if chars.get(key).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+                let key_end = run(key + 1, &|c| py_word(c) || c == '.' || c == '-');
+                let colon = run(key_end, &py_space);
+                if chars.get(colon) == Some(&':') {
+                    out.extend(&chars[i..key]);
+                    out.push('"');
+                    out.extend(&chars[key..key_end]);
+                    out.push_str("\":");
+                    i = colon + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
     }
-    let scientific = format!("{:e}", x.abs());
-    let (mantissa, exponent) = scientific.split_once('e').expect("{:e} writes an exponent");
-    let exponent: i32 = exponent.parse().expect("{:e} writes a whole exponent");
-    let digits = mantissa.replace('.', "");
-    let sign = if x.is_sign_negative() { "-" } else { "" };
-    if !(-4..16).contains(&exponent) {
-        let point = if digits.len() > 1 { "." } else { "" };
-        let mark = if exponent < 0 { '-' } else { '+' };
-        return format!("{sign}{}{point}{}e{mark}{:02}", &digits[..1], &digits[1..], exponent.abs());
-    }
-    if exponent < 0 {
-        return format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize));
-    }
-    let whole = exponent as usize + 1;
-    if digits.len() <= whole {
-        return format!("{sign}{digits}{}.0", "0".repeat(whole - digits.len()));
-    }
-    format!("{sign}{}.{}", &digits[..whole], &digits[whole..])
+    out
 }
 
-/// A Python int as JSON. Python refuses to print more than 4300 digits (unread). Outside
-/// `i64`/`u64` the number is what `serde_json` reads from the digits.
-fn int_value(negative: bool, digits: &str) -> Option<Value> {
+/// `re.sub(r"\0(\d+)\0", lambda i: json.dumps(strings[int(i.group(1))]), body)`.
+/// `None` for a number past the strings, where Python raises `IndexError`.
+fn restore_strings(body: &str, strings: &[&str]) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(i) = rest.find('\0') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with('\0') {
+            let index: usize = after[..digits].parse().ok()?;
+            out.push_str(&Value::String(strings.get(index)?.to_string()).to_string());
+            rest = &after[digits + 1..];
+        } else {
+            out.push('\0');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// An integer as Python holds it, for JSON: exact inside `i64`/`u64`, else the nearest `f64`.
+/// `None` past 4300 digits (Python raises) or past the largest `f64`.
+fn int_number(negative: bool, digits: &str) -> Option<Number> {
     if digits.len() > 4300 {
         return None;
     }
-    let text = if negative && digits != "0" { format!("-{digits}") } else { digits.to_string() };
-    if let Ok(n) = text.parse::<i64>() {
-        return Some(n.into());
+    if let Ok(n) = digits.parse::<u64>() {
+        if !negative {
+            return Some(n.into());
+        }
+        if n <= i64::MAX as u64 + 1 {
+            return Some((n as i128).checked_neg().and_then(|n| i64::try_from(n).ok())?.into());
+        }
     }
-    if let Ok(n) = text.parse::<u64>() {
-        return Some(n.into());
-    }
-    serde_json::from_str(&text).ok()
+    let nearest: f64 = digits.parse().ok()?;
+    Number::from_f64(if negative { -nearest } else { nearest })
 }
 
-/// What Python's `json.loads` reads, which is more than JSON: `NaN`, `Infinity`, integers of any
-/// size, duplicate keys (the last wins).
+/// `json.loads`, as CPython's scanner reads it.
 mod json {
-    use super::{int_value, Map, Number, Value};
+    use super::{int_number, IndexMap, Map, Number, Value};
 
-    /// Python raises RecursionError somewhere past this; here deeper input does not decode.
-    pub const DEPTH: usize = 1000;
-
+    /// A JSON value as Python holds it. `Unholdable` is one that `serde_json` cannot: `NaN`,
+    /// `Infinity`, a float past the largest `f64`, a string with a lone surrogate.
+    #[derive(Clone, Debug)]
     pub enum J {
         Null,
         Bool(bool),
-        Int(bool, String),
-        Float(f64),
+        Num(Number),
         Str(String),
         Arr(Vec<J>),
-        Obj(Vec<(String, J)>),
+        Obj(IndexMap<String, J>),
+        Unholdable,
     }
 
-    impl J {
-        pub fn get(&self, key: &str) -> Option<&J> {
-            match self {
-                J::Obj(items) => items.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-                _ => None,
-            }
-        }
+    pub struct Bad;
+    const MAX_DEPTH: usize = 200;
 
-        /// None where `json.dumps(allow_nan=False)` raises: a float that is not finite.
-        pub fn to_value(&self) -> Option<Value> {
-            Some(match self {
-                J::Null => Value::Null,
-                J::Bool(b) => Value::Bool(*b),
-                J::Int(negative, digits) => int_value(*negative, digits)?,
-                J::Float(x) => Number::from_f64(*x)?.into(),
-                J::Str(s) => Value::String(s.clone()),
-                J::Arr(items) => Value::Array(items.iter().map(J::to_value).collect::<Option<_>>()?),
-                J::Obj(items) => Value::Object(items.iter().map(|(k, v)| Some((k.clone(), v.to_value()?))).collect::<Option<Map<_, _>>>()?),
-            })
-        }
+    pub fn loads(text: &str) -> Result<J, Bad> {
+        let mut scanner = Scanner { s: text.as_bytes(), i: 0, depth: 0 };
+        scanner.space();
+        let value = scanner.value()?;
+        scanner.space();
+        if scanner.i == scanner.s.len() { Ok(value) } else { Err(Bad) }
     }
 
-    /// None where Python raises JSONDecodeError, and where it reads what Rust cannot hold: a lone
-    /// surrogate, an integer of more than 4300 digits (ValueError in Python), nesting past DEPTH.
-    pub fn loads(text: &str) -> Option<J> {
-        let mut d = Decoder { b: text.as_bytes(), text, i: 0, depth: 0 };
-        d.space();
-        let value = d.value()?;
-        d.space();
-        (d.i == d.b.len()).then_some(value)
+    pub fn value(j: J) -> Option<Value> {
+        Some(match j {
+            J::Null => Value::Null,
+            J::Bool(b) => Value::Bool(b),
+            J::Num(n) => Value::Number(n),
+            J::Str(s) => Value::String(s),
+            J::Arr(items) => Value::Array(items.into_iter().map(value).collect::<Option<_>>()?),
+            J::Obj(items) => Value::Object(object(items)?),
+            J::Unholdable => return None,
+        })
     }
 
-    struct Decoder<'a> {
-        b: &'a [u8],
-        text: &'a str,
+    pub fn object(items: IndexMap<String, J>) -> Option<Map<String, Value>> {
+        items.into_iter().map(|(k, v)| Some((k, value(v)?))).collect()
+    }
+
+    struct Scanner<'a> {
+        s: &'a [u8],
         i: usize,
         depth: usize,
     }
 
-    impl Decoder<'_> {
+    impl Scanner<'_> {
         fn space(&mut self) {
-            while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            while matches!(self.s.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                 self.i += 1;
             }
         }
 
-        fn eat(&mut self, word: &str) -> bool {
-            let found = self.b[self.i..].starts_with(word.as_bytes());
-            self.i += if found { word.len() } else { 0 };
-            found
-        }
-
-        fn value(&mut self) -> Option<J> {
-            self.depth += 1;
-            if self.depth > DEPTH {
-                return None;
+        fn word(&mut self, word: &str, value: J) -> Result<J, Bad> {
+            if self.s[self.i..].starts_with(word.as_bytes()) {
+                self.i += word.len();
+                Ok(value)
+            } else {
+                Err(Bad)
             }
-            let value = match *self.b.get(self.i)? {
-                b'"' => J::Str(self.string()?),
-                b'{' => self.object()?,
-                b'[' => self.array()?,
-                _ if self.eat("null") => J::Null,
-                _ if self.eat("true") => J::Bool(true),
-                _ if self.eat("false") => J::Bool(false),
-                _ if self.eat("NaN") => J::Float(f64::NAN),
-                _ if self.eat("Infinity") => J::Float(f64::INFINITY),
-                _ if self.eat("-Infinity") => J::Float(f64::NEG_INFINITY),
-                _ => self.number()?,
-            };
-            self.depth -= 1;
-            Some(value)
         }
 
-        fn object(&mut self) -> Option<J> {
-            let mut items: Vec<(String, J)> = Vec::new();
+        fn value(&mut self) -> Result<J, Bad> {
+            match self.s.get(self.i).ok_or(Bad)? {
+                b'"' => {
+                    self.i += 1;
+                    Ok(self.string()?.map_or(J::Unholdable, J::Str))
+                }
+                b'{' => self.nested(Self::object),
+                b'[' => self.nested(Self::array),
+                b'n' => self.word("null", J::Null),
+                b't' => self.word("true", J::Bool(true)),
+                b'f' => self.word("false", J::Bool(false)),
+                b'N' => self.word("NaN", J::Unholdable),
+                b'I' => self.word("Infinity", J::Unholdable),
+                b'-' if self.s[self.i..].starts_with(b"-Infinity") => self.word("-Infinity", J::Unholdable),
+                _ => self.number(),
+            }
+        }
+
+        fn nested(&mut self, read: fn(&mut Self) -> Result<J, Bad>) -> Result<J, Bad> {
+            self.depth += 1;
+            if self.depth > MAX_DEPTH {
+                return Err(Bad);
+            }
             self.i += 1;
             self.space();
-            if self.eat("}") {
-                return Some(J::Obj(items));
+            let value = read(self)?;
+            self.depth -= 1;
+            Ok(value)
+        }
+
+        fn object(&mut self) -> Result<J, Bad> {
+            let mut items = IndexMap::new();
+            if self.s.get(self.i) == Some(&b'}') {
+                self.i += 1;
+                return Ok(J::Obj(items));
             }
             loop {
-                if self.b.get(self.i) != Some(&b'"') {
-                    return None;
+                if self.s.get(self.i) != Some(&b'"') {
+                    return Err(Bad);
                 }
+                self.i += 1;
                 let key = self.string()?;
                 self.space();
-                if !self.eat(":") {
-                    return None;
+                if self.s.get(self.i) != Some(&b':') {
+                    return Err(Bad);
                 }
+                self.i += 1;
                 self.space();
                 let value = self.value()?;
-                match items.iter_mut().find(|(k, _)| *k == key) {
-                    Some(item) => item.1 = value,
-                    None => items.push((key, value)),
-                }
+                // A key with a lone surrogate cannot be written: keep its place, spoil its value.
+                match key {
+                    Some(key) => items.insert(key, value),
+                    None => items.insert("\u{fffd}".to_string(), J::Unholdable),
+                };
                 self.space();
-                if self.eat("}") {
-                    return Some(J::Obj(items));
+                match self.s.get(self.i) {
+                    Some(b'}') => {
+                        self.i += 1;
+                        return Ok(J::Obj(items));
+                    }
+                    Some(b',') => {
+                        self.i += 1;
+                        self.space();
+                    }
+                    _ => return Err(Bad),
                 }
-                if !self.eat(",") {
-                    return None;
-                }
-                self.space();
             }
         }
 
-        fn array(&mut self) -> Option<J> {
+        fn array(&mut self) -> Result<J, Bad> {
             let mut items = Vec::new();
-            self.i += 1;
-            self.space();
-            if self.eat("]") {
-                return Some(J::Arr(items));
+            if self.s.get(self.i) == Some(&b']') {
+                self.i += 1;
+                return Ok(J::Arr(items));
             }
             loop {
                 items.push(self.value()?);
                 self.space();
-                if self.eat("]") {
-                    return Some(J::Arr(items));
-                }
-                if !self.eat(",") {
-                    return None;
-                }
-                self.space();
-            }
-        }
-
-        fn digits(&mut self) -> usize {
-            let start = self.i;
-            while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
-                self.i += 1;
-            }
-            self.i - start
-        }
-
-        fn number(&mut self) -> Option<J> {
-            let start = self.i;
-            let negative = self.eat("-");
-            if !self.eat("0") && self.digits() == 0 {
-                return None;
-            }
-            let whole = self.i;
-            if self.b.get(self.i) == Some(&b'.') && self.b.get(self.i + 1).is_some_and(u8::is_ascii_digit) {
-                self.i += 1;
-                self.digits();
-            }
-            if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
-                let mark = self.i;
-                self.i += 1;
-                if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
-                    self.i += 1;
-                }
-                if self.digits() == 0 {
-                    self.i = mark;
-                }
-            }
-            if self.i > whole {
-                return self.text[start..self.i].parse().ok().map(J::Float);
-            }
-            let digits = &self.text[start + usize::from(negative)..whole];
-            (digits.len() <= 4300).then(|| J::Int(negative, digits.to_string()))
-        }
-
-        fn hex4(&mut self) -> Option<u32> {
-            let digits = self.text.get(self.i..self.i + 4).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-            self.i += 4;
-            u32::from_str_radix(digits, 16).ok()
-        }
-
-        fn string(&mut self) -> Option<String> {
-            let mut out = String::new();
-            self.i += 1;
-            loop {
-                let start = self.i;
-                while !matches!(*self.b.get(self.i)?, b'"' | b'\\' | 0..=0x1f) {
-                    self.i += 1;
-                }
-                out += &self.text[start..self.i];
-                self.i += 1;
-                match self.b[self.i - 1] {
-                    b'"' => return Some(out),
-                    b'\\' => {}
-                    _ => return None,
-                }
-                self.i += 1;
-                out.push(match *self.b.get(self.i - 1)? {
-                    b'"' => '"',
-                    b'\\' => '\\',
-                    b'/' => '/',
-                    b'b' => '\x08',
-                    b'f' => '\x0c',
-                    b'n' => '\n',
-                    b'r' => '\r',
-                    b't' => '\t',
-                    b'u' => {
-                        let mut code = self.hex4()?;
-                        if (0xd800..0xdc00).contains(&code) && self.eat("\\u") {
-                            let low = self.hex4()?;
-                            // A high surrogate and anything but a low one are two lone code points in Python.
-                            code = if (0xdc00..0xe000).contains(&low) { 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00) } else { 0xd800 };
-                        }
-                        char::from_u32(code)?
+                match self.s.get(self.i) {
+                    Some(b']') => {
+                        self.i += 1;
+                        return Ok(J::Arr(items));
                     }
-                    _ => return None,
-                });
+                    Some(b',') => {
+                        self.i += 1;
+                        self.space();
+                    }
+                    _ => return Err(Bad),
+                }
             }
+        }
+
+        fn hex4(&self, at: usize) -> Result<u32, Bad> {
+            // CPython wants one more character after the four digits.
+            let digits = self.s.get(at..at + 4).filter(|_| at + 4 < self.s.len()).ok_or(Bad)?;
+            digits.iter().try_fold(0, |n, d| Ok(n * 16 + (*d as char).to_digit(16).ok_or(Bad)?))
+        }
+
+        /// The string whose opening quote was just read. `None` when it holds a lone surrogate.
+        fn string(&mut self) -> Result<Option<String>, Bad> {
+            let mut out: Vec<u8> = Vec::new();
+            let mut lone = false;
+            loop {
+                let c = *self.s.get(self.i).ok_or(Bad)?;
+                self.i += 1;
+                match c {
+                    b'"' => break,
+                    0..=0x1f => return Err(Bad),
+                    b'\\' => {
+                        let escape = *self.s.get(self.i).ok_or(Bad)?;
+                        self.i += 1;
+                        let c = match escape {
+                            b'"' | b'\\' | b'/' => escape as char,
+                            b'b' => '\x08',
+                            b'f' => '\x0c',
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
+                            b'u' => {
+                                let mut code = self.hex4(self.i)?;
+                                self.i += 4;
+                                if (0xd800..0xdc00).contains(&code) && self.s[self.i..].starts_with(b"\\u") && self.i + 6 < self.s.len() {
+                                    let low = self.hex4(self.i + 2)?;
+                                    if (0xdc00..0xe000).contains(&low) {
+                                        code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                        self.i += 6;
+                                    }
+                                }
+                                char::from_u32(code).unwrap_or_else(|| {
+                                    lone = true;
+                                    '\u{fffd}'
+                                })
+                            }
+                            _ => return Err(Bad),
+                        };
+                        out.extend(c.encode_utf8(&mut [0; 4]).bytes());
+                    }
+                    _ => out.push(c),
+                }
+            }
+            // The input was a `str` and only whole escapes were replaced, so this is UTF-8.
+            let text = String::from_utf8(out).map_err(|_| Bad)?;
+            Ok((!lone).then_some(text))
+        }
+
+        fn number(&mut self) -> Result<J, Bad> {
+            let start = self.i;
+            let digits = |s: &[u8], mut i: usize| {
+                while s.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+                i
+            };
+            let mut i = start + usize::from(self.s.get(start) == Some(&b'-'));
+            i = match self.s.get(i) {
+                Some(b'0') => i + 1,
+                Some(b'1'..=b'9') => digits(self.s, i),
+                _ => return Err(Bad),
+            };
+            let mut float = false;
+            if self.s.get(i) == Some(&b'.') && self.s.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                float = true;
+                i = digits(self.s, i + 2);
+            }
+            if matches!(self.s.get(i), Some(b'e' | b'E')) {
+                let sign = i + 1 + usize::from(matches!(self.s.get(i + 1), Some(b'+' | b'-')));
+                let end = digits(self.s, sign);
+                if end > sign {
+                    float = true;
+                    i = end;
+                }
+            }
+            let text = std::str::from_utf8(&self.s[start..i]).map_err(|_| Bad)?;
+            self.i = i;
+            let number = if float {
+                text.parse::<f64>().ok().and_then(Number::from_f64)
+            } else {
+                let negative = text.starts_with('-');
+                int_number(negative, text.trim_start_matches('-'))
+            };
+            Ok(number.map_or(J::Unholdable, J::Num))
         }
     }
 }
 
-/// Python expressions, as much of them as `_pythonic` needs: whether the text is one valid
-/// expression (`ast.parse(mode="eval")`), its tree, the literal value of a subtree
-/// (`ast.literal_eval`) and the source of a callee (`ast.unparse`), all as CPython 3.13 has them.
-///
-/// Hand-written, scannerless recursive descent over the 3.13 expression grammar. Rejected:
-/// `rustpython-parser` and ruff's parser (their own grammar versions and error rules, so the
-/// valid/invalid line differs from CPython's in ways this crate could not fix, and neither has
-/// `literal_eval` or `unparse`); `tree-sitter-python` (recovers from errors, so it cannot say
-/// "invalid"); embedding CPython (the port would still need Python); and reading only
-/// `[name(key=literal)]` (Python counts one unread call per element of a valid list and one for
-/// an invalid body, so validity of every other element decides the count).
+/// Python 3.13 expressions: what `ast.parse(text, mode="eval")` accepts, what `ast.unparse` prints
+/// for a call's name and what `ast.literal_eval` makes of its values.
 mod py {
-    use super::{float_repr, int_value, Call, Map, Number, Value, UNPRINTABLE};
+    use super::{int_number, Call, Map, Number, Value};
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
     use unicode_normalization::UnicodeNormalization;
 
-    /// Expressions nested deeper than this without brackets are a syntax error here.
-    pub const NEST: usize = 1000;
-    /// More operators and trailers than this in one body are a syntax error here.
-    pub const CHAIN: usize = 1000;
-    /// CPython's tokenizer stops at 200 open brackets.
-    const BRACKETS: usize = 200;
+    /// Not Python: `ast.parse` raises `SyntaxError`, or a later step raises.
+    pub struct Bad;
+    type R<T> = Result<T, Bad>;
 
-    /// Err is Python's SyntaxError.
-    type R<T> = Result<T, ()>;
+    /// CPython's `MAXLEVEL`: how deep brackets nest before "too many nested parentheses".
+    const MAX_BRACKETS: usize = 200;
+    /// Nested unary operators, `**`, `lambda` and `else` branches. See the module's notes.
+    const MAX_NESTING: usize = 200;
+    /// Chained binary operators, and chained trailers on one primary.
+    const MAX_CHAIN: usize = 500;
+    /// `sys.get_int_max_str_digits()`.
+    const MAX_INT_DIGITS: usize = 4300;
 
-    const KEYWORDS: [&str; 35] = [
-        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except",
-        "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
-        "while", "with", "yield",
-    ];
-
-    pub enum C {
+    #[derive(Clone, Debug)]
+    pub enum Const {
         None,
         True,
         False,
         Ellipsis,
-        /// Decimal digits; None when Python refuses to print them (more than 4300).
-        Int(Option<String>),
+        /// Decimal digits, no sign, no leading zeros.
+        Int(String),
         Float(f64),
         Imaginary(f64),
-        /// `lossy`: the literal held a lone surrogate, which is U+FFFD here.
-        Str { s: String, u: bool, lossy: bool },
+        /// `None` for a string with a lone surrogate, which a Rust string cannot hold.
+        Str { value: Option<String>, u_prefix: bool },
         Bytes(Vec<u8>),
     }
 
-    /// A piece of an f-string.
-    pub enum F {
-        Text(String),
-        Field { value: Box<E>, conversion: Option<char>, spec: Option<Vec<F>> },
+    #[derive(Clone, Debug)]
+    pub enum FPart {
+        Literal(Option<String>),
+        Field(Box<Field>),
     }
 
-    type Param = (String, Option<E>);
-
-    #[derive(Default)]
-    pub struct Params {
-        positional_only: Vec<Param>,
-        plain: Vec<Param>,
-        star: bool,
-        var_positional: Option<String>,
-        keyword_only: Vec<Param>,
-        var_keyword: Option<String>,
+    #[derive(Clone, Debug)]
+    pub struct Field {
+        value: Expr,
+        conversion: Option<char>,
+        spec: Option<Vec<FPart>>,
     }
 
-    pub struct For {
+    #[derive(Clone, Debug)]
+    pub struct Generator {
         is_async: bool,
-        target: E,
-        iter: E,
-        ifs: Vec<E>,
+        target: Expr,
+        iter: Expr,
+        ifs: Vec<Expr>,
     }
 
-    pub enum E {
+    type Param = (String, Option<Expr>);
+
+    #[derive(Clone, Debug, Default)]
+    pub struct Params {
+        posonly: Vec<Param>,
+        args: Vec<Param>,
+        vararg: Option<String>,
+        kwonly: Vec<Param>,
+        kwarg: Option<String>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Comp {
+        List,
+        Set,
+        Generator,
+    }
+
+    /// The `ast` nodes an expression can hold. Operators are kept as their source text.
+    #[derive(Clone, Debug)]
+    pub enum Expr {
         Name(String),
-        Constant(C),
-        JoinedStr(Vec<F>),
-        Tuple(Vec<E>),
-        List(Vec<E>),
-        Set(Vec<E>),
-        /// A key of None is `**value`.
-        Dict(Vec<(Option<E>, E)>),
-        /// The brackets, the element, the clauses.
-        Comprehension(&'static str, Box<E>, Vec<For>),
-        DictComp(Box<(E, E)>, Vec<For>),
-        BoolOp(&'static str, Vec<E>),
-        BinOp(Box<E>, &'static str, Box<E>),
-        UnaryOp(&'static str, Box<E>),
-        Compare(Box<E>, Vec<(&'static str, E)>),
-        IfExp(Box<[E; 3]>),
-        Lambda(Box<Params>, Box<E>),
-        NamedExpr(Box<E>, Box<E>),
-        Await(Box<E>),
-        Yield(Option<Box<E>>),
-        YieldFrom(Box<E>),
-        /// The callee, the positional arguments, the keywords (a name of None is `**value`).
-        Call(Box<E>, Vec<E>, Vec<(Option<String>, E)>),
-        Attribute(Box<E>, String),
-        Subscript(Box<E>, Box<E>),
-        Starred(Box<E>),
-        Slice(Box<[Option<E>; 3]>),
+        Const(Const),
+        JoinedStr(Vec<FPart>),
+        Tuple(Vec<Expr>),
+        List(Vec<Expr>),
+        Set(Vec<Expr>),
+        /// A `None` key is `**value`.
+        Dict(Vec<(Option<Expr>, Expr)>),
+        Starred(Box<Expr>),
+        Unary(&'static str, Box<Expr>),
+        Binary(Box<Expr>, &'static str, Box<Expr>),
+        Bool(&'static str, Vec<Expr>),
+        Compare(Box<Expr>, Vec<(&'static str, Expr)>),
+        /// body, test, orelse
+        IfExp(Box<[Expr; 3]>),
+        Lambda(Box<Params>, Box<Expr>),
+        Named(String, Box<Expr>),
+        Await(Box<Expr>),
+        Yield(Option<Box<Expr>>),
+        YieldFrom(Box<Expr>),
+        Attribute(Box<Expr>, String),
+        Subscript(Box<Expr>, Box<Expr>),
+        /// lower, upper, step
+        Slice(Box<[Option<Expr>; 3]>),
+        /// func, args, keywords; a `None` keyword is `**value`.
+        Call(Box<Expr>, Vec<Expr>, Vec<(Option<String>, Expr)>),
+        Comp(Comp, Box<Expr>, Vec<Generator>),
+        DictComp(Box<(Expr, Expr)>, Vec<Generator>),
     }
 
-    /// The tree of `ast.parse(body, mode="eval").body`, or None for a SyntaxError.
-    pub fn parse(body: &str) -> Option<E> {
-        if body.contains('\0') {
-            return None;
+    #[derive(Clone, Debug)]
+    enum StrTok {
+        Text { value: Option<String>, u_prefix: bool },
+        Bytes(Vec<u8>),
+        F(Vec<FPart>),
+    }
+
+    #[derive(Clone, Debug)]
+    enum Tok {
+        Name(String),
+        Num(Const),
+        Str(StrTok),
+        /// An operator or a keyword.
+        Op(&'static str),
+        /// The `:` that starts an f-string field's format spec. No expression takes it.
+        SpecColon,
+        Newline,
+        Eof,
+    }
+
+    const KEYWORDS: [&str; 35] = [
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else",
+        "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise",
+        "return", "try", "while", "with", "yield",
+    ];
+    /// Longest first.
+    const OPERATORS: [&str; 49] = [
+        "**=", "//=", ">>=", "<<=", "...", "**", "//", ">>", "<<", "==", "!=", "<=", ">=", "<>", "->", ":=", "+=", "-=", "*=", "/=", "%=",
+        "&=", "|=", "^=", "@=", "(", ")", "[", "]", "{", "}", ",", ":", ";", ".", "+", "-", "*", "/", "%", "&", "|", "^", "~", "<", ">",
+        "=", "@", "!",
+    ];
+
+    /// `ast.parse(text, mode="eval").body`.
+    pub fn parse(text: &str) -> R<Expr> {
+        if text.contains('\0') {
+            return Err(Bad);
         }
-        let s: Vec<char> = body.replace("\r\n", "\n").replace('\r', "\n").chars().collect();
-        let mut p = P { s, pos: 0, brackets: 0, nest: 0, chain: 0, field: false };
-        p.eval().ok()
+        // The tokenizer reads universal newlines and a last line that ends.
+        let mut src: Vec<char> = text.replace("\r\n", "\n").replace('\r', "\n").chars().collect();
+        if src.last() != Some(&'\n') {
+            src.push('\n');
+        }
+        let mut p = Parser { src, pos: 0, tok_start: 0, brackets: Vec::new(), fields: Vec::new(), line_start: true, line_has_token: false, peeked: None, consumed: 0, nesting: 0 };
+        let tree = p.expressions(false)?;
+        p.eat("NEWLINE")?;
+        p.expect("EOF")?;
+        Ok(tree)
     }
 
-    struct P {
-        s: Vec<char>,
+    /// The tokenizer and the parser in one: tokens are read as the grammar asks for them, because
+    /// an f-string's fields are expressions the tokenizer has to hand back to the parser.
+    struct Parser {
+        src: Vec<char>,
         pos: usize,
-        /// Open brackets: a newline is whitespace inside them.
-        brackets: usize,
-        nest: usize,
-        chain: usize,
-        /// At the top of an f-string replacement field, where `:`, `!` and `=` end the expression.
-        field: bool,
+        /// Where the last token read began.
+        tok_start: usize,
+        brackets: Vec<char>,
+        /// For each open f-string field, the bracket depth just inside its `{`.
+        fields: Vec<usize>,
+        line_start: bool,
+        line_has_token: bool,
+        peeked: Option<Tok>,
+        /// Tokens taken so far, to tell a bare `name` from `(name)`.
+        consumed: usize,
+        nesting: usize,
     }
 
-    fn word_char(c: char) -> bool {
-        c.is_ascii_alphanumeric() || c == '_' || c as u32 >= 0x80
+    fn can_start_expression(op: &str, starred: bool) -> bool {
+        matches!(op, "NAME" | "NUM" | "STR" | "(" | "[" | "{" | "-" | "+" | "~" | "not" | "lambda" | "await" | "None" | "True" | "False" | "...")
+            || (starred && op == "*")
     }
 
-    fn string_prefix(word: &str) -> bool {
-        matches!(word.to_ascii_lowercase().as_str(), "r" | "u" | "b" | "f" | "br" | "rb" | "fr" | "rf")
+    fn is_digit(s: &[char], i: usize) -> bool {
+        s.get(i).is_some_and(char::is_ascii_digit)
     }
 
-    impl P {
-        fn cur(&self) -> Option<char> {
-            self.s.get(self.pos).copied()
+    /// CPython's `tok_decimal_tail`: digits with single underscores between them.
+    fn decimal_tail(s: &[char], mut i: usize) -> R<usize> {
+        loop {
+            while is_digit(s, i) {
+                i += 1;
+            }
+            if s.get(i) != Some(&'_') {
+                return Ok(i);
+            }
+            i += 1;
+            if !is_digit(s, i) {
+                return Err(Bad);
+            }
         }
+    }
 
-        fn at(&self, n: usize) -> Option<char> {
-            self.s.get(self.pos + n).copied()
+    fn starts_with(s: &[char], i: usize, word: &str) -> bool {
+        word.chars().enumerate().all(|(k, c)| s.get(i + k) == Some(&c))
+    }
+
+    /// CPython's `verify_end_of_number`: a number may run into `and`, `else`, `for`, `if`, `in`,
+    /// `is`, `not` or `or` (a warning there), and into no other name.
+    fn end_of_number(s: &[char], i: usize) -> R<()> {
+        if ["and", "else", "for", "if", "in", "is", "not", "or"].iter().any(|k| starts_with(s, i, k)) {
+            return Ok(());
         }
-
-        fn looking(&self, t: &str) -> bool {
-            t.chars().enumerate().all(|(i, c)| self.at(i) == Some(c))
+        match s.get(i) {
+            Some(c) if c.is_ascii_alphanumeric() || *c == '_' => Err(Bad),
+            _ => Ok(()),
         }
+    }
 
-        fn text(&self, from: usize, to: usize) -> String {
-            self.s[from..to].iter().collect()
+    /// Digits in base 2, 8 or 16 as decimal digits.
+    fn to_decimal(digits: &str, radix: u32) -> String {
+        if digits.len() > 20_000 {
+            return "9".repeat(MAX_INT_DIGITS + 1); // too long for Python to print, whatever its value
         }
+        const BASE: u64 = 1_000_000_000;
+        let mut limbs: Vec<u32> = vec![0];
+        for d in digits.chars().filter_map(|c| c.to_digit(radix)) {
+            let mut carry = u64::from(d);
+            for limb in limbs.iter_mut() {
+                let v = u64::from(*limb) * u64::from(radix) + carry;
+                *limb = (v % BASE) as u32;
+                carry = v / BASE;
+            }
+            if carry > 0 {
+                limbs.push(carry as u32);
+            }
+        }
+        let mut out = limbs.last().map(u32::to_string).unwrap_or_default();
+        for limb in limbs.iter().rev().skip(1) {
+            out.push_str(&format!("{limb:09}"));
+        }
+        out
+    }
 
-        /// Whitespace, comments, backslash-newline, and newlines inside brackets.
-        fn skip(&mut self) -> R<()> {
-            loop {
-                match self.cur() {
-                    Some(' ' | '\t' | '\x0c') => self.pos += 1,
-                    Some('\n') if self.brackets > 0 => self.pos += 1,
-                    Some('#') => {
-                        while !matches!(self.cur(), None | Some('\n')) {
-                            self.pos += 1;
-                        }
+    /// `\N{name}`. CPython takes names and aliases in any case, not named sequences.
+    fn named_char(name: &str) -> Option<char> {
+        unicode_names2::character(name)
+    }
+
+    fn hex(s: &[char], i: usize, n: usize) -> R<u32> {
+        let digits = s.get(i..i + n).ok_or(Bad)?;
+        digits.iter().try_fold(0u32, |v, c| Ok(v * 16 + c.to_digit(16).ok_or(Bad)?))
+    }
+
+    /// One escape of a `str` or `bytes` literal that both read the same way: the value, and how
+    /// many characters after the backslash it took. `None` when the escape is not a shared one.
+    fn simple_escape(s: &[char], i: usize) -> R<Option<(u32, usize)>> {
+        Ok(Some(match s[i] {
+            '\\' | '\'' | '"' => (s[i] as u32, 1),
+            'a' => (7, 1),
+            'b' => (8, 1),
+            'f' => (12, 1),
+            'n' => (10, 1),
+            'r' => (13, 1),
+            't' => (9, 1),
+            'v' => (11, 1),
+            '0'..='7' => {
+                let n = s[i..].iter().take(3).take_while(|c| ('0'..='7').contains(*c)).count();
+                (s[i..i + n].iter().fold(0, |v, c| v * 8 + c.to_digit(8).unwrap_or(0)), n)
+            }
+            'x' => (hex(s, i + 1, 2)?, 3),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The body of a `str` literal with its escapes read. `Ok(None)` for a lone surrogate.
+    fn decode_str(s: &[char]) -> R<Option<String>> {
+        let mut out = String::new();
+        let mut lone = false;
+        let mut i = 0;
+        while i < s.len() {
+            if s[i] != '\\' {
+                out.push(s[i]);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if i == s.len() {
+                out.push('\\'); // only before a `{` of an f-string
+                break;
+            }
+            let (code, len) = match simple_escape(s, i)? {
+                Some(read) => read,
+                None => match s[i] {
+                    '\n' => {
+                        i += 1;
+                        continue;
                     }
-                    Some('\\') if self.at(1) == Some('\n') && self.at(2).is_some() => self.pos += 2,
-                    Some('\\') => return Err(()),
-                    _ => return Ok(()),
+                    'u' => (hex(s, i + 1, 4)?, 5),
+                    'U' => (hex(s, i + 1, 8)?, 9),
+                    'N' => {
+                        if s.get(i + 1) != Some(&'{') {
+                            return Err(Bad);
+                        }
+                        let close = s[i..].iter().position(|c| *c == '}').ok_or(Bad)?;
+                        let name: String = s[i + 2..i + close].iter().collect();
+                        (named_char(&name).ok_or(Bad)? as u32, close + 1)
+                    }
+                    other => {
+                        out.push('\\'); // an escape Python does not know stays as written
+                        out.push(other);
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
+            i += len;
+            if code > 0x10ffff {
+                return Err(Bad);
+            }
+            match char::from_u32(code) {
+                Some(c) => out.push(c),
+                None => lone = true,
+            }
+        }
+        Ok((!lone).then_some(out))
+    }
+
+    /// The body of a `bytes` literal, already known to be ASCII.
+    fn decode_bytes(s: &[char]) -> R<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            if s[i] != '\\' || i + 1 == s.len() {
+                out.push(s[i] as u8);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            match simple_escape(s, i)? {
+                Some((code, len)) => {
+                    out.push(code as u8);
+                    i += len;
+                }
+                None => {
+                    if s[i] != '\n' {
+                        out.extend([b'\\', s[i] as u8]);
+                    }
+                    i += 1;
                 }
             }
         }
+        Ok(out)
+    }
 
-        fn peek(&mut self) -> R<Option<char>> {
-            self.skip()?;
-            Ok(self.cur())
+    /// Adjacent literal parts as one, empty ones dropped, as the parser joins them.
+    fn join_parts(parts: Vec<FPart>) -> Vec<FPart> {
+        let mut out: Vec<FPart> = Vec::new();
+        for part in parts {
+            match (out.last_mut(), part) {
+                (_, FPart::Literal(Some(text))) if text.is_empty() => {}
+                (Some(FPart::Literal(last)), FPart::Literal(text)) => {
+                    *last = match (last.take(), text) {
+                        (Some(a), Some(b)) => Some(a + &b),
+                        _ => None,
+                    }
+                }
+                (_, part) => out.push(part),
+            }
+        }
+        out
+    }
+
+    impl Parser {
+        fn at(&self, ahead: usize) -> Option<char> {
+            self.src.get(self.pos + ahead).copied()
         }
 
-        /// Eat `t` if it is next.
-        fn tok(&mut self, t: &str) -> R<bool> {
-            self.skip()?;
-            let found = self.looking(t);
-            self.pos += if found { t.chars().count() } else { 0 };
+        // ---- tokens ----
+
+        /// What the next token is: an operator or keyword as written, else its kind in capitals.
+        fn op(&mut self) -> R<&'static str> {
+            if self.peeked.is_none() {
+                self.peeked = Some(self.lex()?);
+            }
+            Ok(match &self.peeked {
+                Some(Tok::Op(op)) => op,
+                Some(Tok::Name(_)) => "NAME",
+                Some(Tok::Num(_)) => "NUM",
+                Some(Tok::Str(_)) => "STR",
+                Some(Tok::SpecColon) => "SPEC",
+                Some(Tok::Newline) => "NEWLINE",
+                Some(Tok::Eof) | None => "EOF",
+            })
+        }
+
+        fn next(&mut self) -> R<Tok> {
+            self.op()?;
+            self.consumed += 1;
+            self.peeked.take().ok_or(Bad)
+        }
+
+        fn eat(&mut self, op: &str) -> R<bool> {
+            let found = self.op()? == op;
+            if found {
+                self.next()?;
+            }
             Ok(found)
         }
 
-        /// Eat `t` if it is next and is not the start of a longer operator.
-        fn op(&mut self, t: &str, longer: &str) -> R<bool> {
-            self.skip()?;
-            let found = self.looking(t) && !self.at(t.len()).is_some_and(|c| longer.contains(c));
-            self.pos += if found { t.len() } else { 0 };
-            Ok(found)
-        }
-
-        fn expect(&mut self, t: &str) -> R<()> {
-            if self.tok(t)? { Ok(()) } else { Err(()) }
-        }
-
-        fn colon(&mut self) -> R<bool> {
-            self.op(":", "=")
-        }
-
-        fn open(&mut self) -> R<bool> {
-            self.brackets += 1;
-            if self.brackets > BRACKETS {
-                return Err(());
-            }
-            Ok(std::mem::replace(&mut self.field, false))
-        }
-
-        fn close(&mut self, t: &str, field: bool) -> R<()> {
-            self.expect(t)?;
-            self.brackets -= 1;
-            self.field = field;
-            Ok(())
-        }
-
-        fn link(&mut self) -> R<()> {
-            self.chain += 1;
-            if self.chain > CHAIN { Err(()) } else { Ok(()) }
-        }
-
-        fn deeper<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-            self.nest += 1;
-            if self.nest > NEST {
-                return Err(());
-            }
-            let out = f(self);
-            self.nest -= 1;
-            out
-        }
-
-        /// The word at the cursor (letters, digits, `_`, anything not ASCII), if one starts here.
-        fn word(&mut self) -> R<Option<String>> {
-            self.skip()?;
-            if !self.cur().is_some_and(|c| word_char(c) && !c.is_ascii_digit()) {
-                return Ok(None);
-            }
-            let end = (self.pos..self.s.len()).find(|&i| !word_char(self.s[i])).unwrap_or(self.s.len());
-            Ok(Some(self.text(self.pos, end)))
-        }
-
-        fn peek_kw(&mut self, kw: &str) -> R<bool> {
-            Ok(self.word()?.as_deref() == Some(kw))
-        }
-
-        fn kw(&mut self, kw: &str) -> R<bool> {
-            let found = self.peek_kw(kw)?;
-            self.pos += if found { kw.len() } else { 0 };
-            Ok(found)
-        }
-
-        /// Eat a NAME: a word that is not a keyword and not the prefix of a string. NFKC, as
-        /// Python normalises identifiers.
-        fn ident(&mut self) -> R<Option<String>> {
-            let Some(word) = self.word()? else { return Ok(None) };
-            let len = word.chars().count();
-            if KEYWORDS.contains(&word.as_str()) || (matches!(self.at(len), Some('"' | '\'')) && string_prefix(&word)) {
-                return Ok(None);
-            }
-            self.pos += len;
-            if word.is_ascii() {
-                return Ok(Some(word));
-            }
-            let mut chars = word.chars();
-            let first = chars.next().expect("a word has a first character");
-            if !(first == '_' || unicode_ident::is_xid_start(first)) || !chars.all(unicode_ident::is_xid_continue) {
-                return Err(());
-            }
-            Ok(Some(word.nfkc().collect()))
+        fn expect(&mut self, op: &str) -> R<()> {
+            if self.eat(op)? { Ok(()) } else { Err(Bad) }
         }
 
         fn name(&mut self) -> R<String> {
-            self.ident()?.ok_or(())
+            match self.next()? {
+                Tok::Name(name) => Ok(name),
+                _ => Err(Bad),
+            }
         }
 
-        /// `eval_input: expressions NEWLINE* ENDMARKER`, after any blank and comment lines.
-        fn eval(&mut self) -> R<E> {
+        fn nest(&mut self) -> R<()> {
+            self.nesting += 1;
+            if self.nesting > MAX_NESTING { Err(Bad) } else { Ok(()) }
+        }
+
+        fn lex(&mut self) -> R<Tok> {
             loop {
-                let mut column = 0;
-                while let Some(c @ (' ' | '\t' | '\x0c')) = self.cur() {
-                    column = match c {
-                        ' ' => column + 1,
-                        '\t' => (column / 8 + 1) * 8,
-                        _ => 0,
-                    };
+                if std::mem::take(&mut self.line_start) && self.brackets.is_empty() {
+                    let mut column = 0;
+                    loop {
+                        match self.at(0) {
+                            Some(' ') => column += 1,
+                            Some('\t') => column = (column / 8 + 1) * 8,
+                            Some('\x0c') => column = 0,
+                            _ => break,
+                        }
+                        self.pos += 1;
+                    }
+                    // An indented line that holds anything is an INDENT, which no expression has.
+                    if column > 0 && !matches!(self.at(0), Some('#' | '\n') | None) {
+                        return Err(Bad);
+                    }
+                }
+                while matches!(self.at(0), Some(' ' | '\t' | '\x0c')) {
                     self.pos += 1;
                 }
-                match self.cur() {
-                    Some('#') => self.skip()?,
-                    Some('\n') => self.pos += 1,
-                    _ if column > 0 => return Err(()),
-                    _ => break,
+                self.tok_start = self.pos;
+                match self.at(0) {
+                    None if !self.brackets.is_empty() => return Err(Bad),
+                    None if std::mem::take(&mut self.line_has_token) => return Ok(Tok::Newline),
+                    None => return Ok(Tok::Eof),
+                    Some('#') => {
+                        while !matches!(self.at(0), Some('\n') | None) {
+                            self.pos += 1;
+                        }
+                    }
+                    Some('\n') => {
+                        self.pos += 1;
+                        if self.brackets.is_empty() {
+                            self.line_start = true;
+                            if std::mem::take(&mut self.line_has_token) {
+                                return Ok(Tok::Newline);
+                            }
+                        }
+                    }
+                    Some('\\') => {
+                        if self.at(1) != Some('\n') || self.at(2).is_none() {
+                            return Err(Bad);
+                        }
+                        self.pos += 2;
+                    }
+                    Some(_) => break,
                 }
             }
-            let tree = self.expressions(false, "\n")?;
-            loop {
-                match self.peek()? {
-                    None => return Ok(tree),
-                    Some('\n') => self.pos += 1,
-                    Some(_) => return Err(()),
-                }
+            self.line_has_token = true;
+            let c = self.at(0).ok_or(Bad)?;
+            if c.is_ascii_digit() || (c == '.' && is_digit(&self.src, self.pos + 1)) {
+                return self.number();
             }
+            if c == '"' || c == '\'' {
+                return self.string("");
+            }
+            if c == '_' || c.is_ascii_alphabetic() || !c.is_ascii() {
+                return self.word();
+            }
+            if c == ':' && self.fields.last() == Some(&self.brackets.len()) {
+                self.pos += 1;
+                return Ok(Tok::SpecColon);
+            }
+            let op = *OPERATORS.iter().find(|op| starts_with(&self.src, self.pos, op)).ok_or(Bad)?;
+            self.pos += op.len();
+            match op {
+                "(" | "[" | "{" => {
+                    if self.brackets.len() >= MAX_BRACKETS {
+                        return Err(Bad);
+                    }
+                    self.brackets.push(c);
+                }
+                ")" | "]" | "}" => {
+                    let open = self.brackets.pop().ok_or(Bad)?;
+                    if !matches!((open, c), ('(', ')') | ('[', ']') | ('{', '}')) {
+                        return Err(Bad);
+                    }
+                }
+                _ => {}
+            }
+            Ok(Tok::Op(op))
         }
 
-        /// `expressions` or `star_expressions`: one expression, or a tuple when a comma follows.
-        /// `ends` are the characters that may follow a trailing comma.
-        fn expressions(&mut self, star: bool, ends: &str) -> R<E> {
-            let first = if star { self.star_expression()? } else { self.expression()? };
-            if !self.tok(",")? {
-                return Ok(first);
+        fn word(&mut self) -> R<Tok> {
+            let start = self.pos;
+            while self.at(0).is_some_and(|c| c == '_' || c.is_ascii_alphanumeric() || !c.is_ascii()) {
+                self.pos += 1;
             }
-            let mut items = vec![first];
-            while !self.peek()?.is_none_or(|c| ends.contains(c)) {
-                items.push(if star { self.star_expression()? } else { self.expression()? });
-                if !self.tok(",")? {
+            let word: String = self.src[start..self.pos].iter().collect();
+            if matches!(self.at(0), Some('"' | '\'')) && ["b", "r", "u", "f", "br", "rb", "fr", "rf"].contains(&word.to_ascii_lowercase().as_str()) {
+                return self.string(&word);
+            }
+            if let Some(keyword) = KEYWORDS.iter().find(|k| **k == word) {
+                return Ok(Tok::Op(keyword));
+            }
+            if word.is_ascii() {
+                return Ok(Tok::Name(word));
+            }
+            let mut chars = word.chars();
+            let first = chars.next().ok_or(Bad)?;
+            if !(first == '_' || unicode_ident::is_xid_start(first)) || !chars.all(unicode_ident::is_xid_continue) {
+                return Err(Bad);
+            }
+            Ok(Tok::Name(word.nfkc().collect()))
+        }
+
+        /// A number, as CPython's tokenizer walks it.
+        fn number(&mut self) -> R<Tok> {
+            let s = &self.src;
+            let start = self.pos;
+            let mut i = start;
+            let radix = match (s[i], s.get(i + 1).map(char::to_ascii_lowercase)) {
+                ('0', Some('x')) => 16,
+                ('0', Some('o')) => 8,
+                ('0', Some('b')) => 2,
+                _ => 10,
+            };
+            let text = |from: usize, to: usize| s[from..to].iter().filter(|c| **c != '_').collect::<String>();
+            if radix != 10 {
+                i += 2;
+                loop {
+                    if s.get(i) == Some(&'_') {
+                        i += 1;
+                    }
+                    if !s.get(i).is_some_and(|c| c.is_digit(radix)) {
+                        return Err(Bad);
+                    }
+                    while s.get(i).is_some_and(|c| c.is_digit(radix)) {
+                        i += 1;
+                    }
+                    if s.get(i) != Some(&'_') {
+                        break;
+                    }
+                }
+                if is_digit(s, i) {
+                    return Err(Bad);
+                }
+                end_of_number(s, i)?;
+                let value = to_decimal(&text(start + 2, i), radix);
+                self.pos = i;
+                return Ok(Tok::Num(Const::Int(value)));
+            }
+            let mut float = false;
+            let mut old_octal = false;
+            if s[i] == '0' {
+                loop {
+                    if s.get(i) == Some(&'_') {
+                        i += 1;
+                        if !is_digit(s, i) {
+                            return Err(Bad);
+                        }
+                    }
+                    if s.get(i) != Some(&'0') {
+                        break;
+                    }
+                    i += 1;
+                }
+                if is_digit(s, i) {
+                    old_octal = true;
+                    i = decimal_tail(s, i)?;
+                }
+            } else if s[i] != '.' {
+                i = decimal_tail(s, i)?;
+            }
+            if s.get(i) == Some(&'.') {
+                float = true;
+                i += 1;
+                if is_digit(s, i) {
+                    i = decimal_tail(s, i)?;
+                }
+            }
+            let mut imaginary = false;
+            let mut checked = false;
+            if matches!(s.get(i), Some('e' | 'E')) {
+                let mut k = i + 1;
+                if matches!(s.get(k), Some('+' | '-')) {
+                    k += 1;
+                    if !is_digit(s, k) {
+                        return Err(Bad);
+                    }
+                }
+                if is_digit(s, k) {
+                    float = true;
+                    i = decimal_tail(s, k)?;
+                } else if starts_with(s, i, "else") {
+                    checked = true; // `1else`: the number stops before the keyword
+                } else {
+                    return Err(Bad);
+                }
+            }
+            if !checked {
+                if matches!(s.get(i), Some('j' | 'J')) {
+                    imaginary = true;
+                    i += 1;
+                }
+                end_of_number(s, i)?;
+            }
+            if old_octal && !float && !imaginary {
+                return Err(Bad); // 017
+            }
+            let digits = text(start, i - usize::from(imaginary));
+            self.pos = i;
+            Ok(Tok::Num(if imaginary {
+                Const::Imaginary(digits.parse().map_err(|_| Bad)?)
+            } else if float {
+                Const::Float(digits.parse().map_err(|_| Bad)?)
+            } else if digits.len() > MAX_INT_DIGITS {
+                return Err(Bad);
+            } else {
+                let value = digits.trim_start_matches('0');
+                Const::Int(if value.is_empty() { "0" } else { value }.to_string())
+            }))
+        }
+
+        /// A string literal: `self.pos` is at its opening quote, `prefix` is what stood before it.
+        fn string(&mut self, prefix: &str) -> R<Tok> {
+            let lower = prefix.to_ascii_lowercase();
+            let (raw, bytes) = (lower.contains('r'), lower.contains('b'));
+            let quote = self.at(0).ok_or(Bad)?;
+            let triple = self.at(1) == Some(quote) && self.at(2) == Some(quote);
+            self.pos += if triple { 3 } else { 1 };
+            if lower.contains('f') {
+                return Ok(Tok::Str(StrTok::F(self.fstring_parts(raw, quote, triple, false, 0)?)));
+            }
+            let start = self.pos;
+            let end = loop {
+                match self.at(0) {
+                    None => return Err(Bad),
+                    Some('\n') if !triple => return Err(Bad),
+                    Some('\\') => self.pos += 2,
+                    Some(c) if c == quote && (!triple || (self.at(1) == Some(quote) && self.at(2) == Some(quote))) => {
+                        self.pos += if triple { 3 } else { 1 };
+                        break self.pos - if triple { 3 } else { 1 };
+                    }
+                    Some(_) => self.pos += 1,
+                }
+            };
+            let body = self.src.get(start..end).ok_or(Bad)?;
+            Ok(Tok::Str(if bytes {
+                if !body.iter().all(char::is_ascii) {
+                    return Err(Bad);
+                }
+                StrTok::Bytes(if raw { body.iter().map(|c| *c as u8).collect() } else { decode_bytes(body)? })
+            } else {
+                let value = if raw { Some(body.iter().collect()) } else { decode_str(body)? };
+                StrTok::Text { value, u_prefix: prefix == "u" }
+            }))
+        }
+
+        /// The parts of an f-string up to its closing quote, or of a format spec up to the `}`
+        /// (or the end of the line) that ends it. CPython's `tok_get_fstring_mode`.
+        fn fstring_parts(&mut self, raw: bool, quote: char, triple: bool, spec: bool, depth: usize) -> R<Vec<FPart>> {
+            let mut parts = Vec::new();
+            let mut text: Vec<char> = Vec::new();
+            let mut in_name = false; // inside \N{...}
+            let flush = |text: &mut Vec<char>, parts: &mut Vec<FPart>| -> R<()> {
+                if !text.is_empty() {
+                    parts.push(FPart::Literal(if raw { Some(text.iter().collect()) } else { decode_str(text)? }));
+                    text.clear();
+                }
+                Ok(())
+            };
+            loop {
+                let c = self.at(0).ok_or(Bad)?;
+                if c == quote && (!triple || (self.at(1) == Some(quote) && self.at(2) == Some(quote))) {
+                    if spec {
+                        return Err(Bad);
+                    }
+                    self.pos += if triple { 3 } else { 1 };
                     break;
                 }
+                match c {
+                    '\n' if !triple && spec => break,
+                    '\n' if !triple => return Err(Bad),
+                    '{' if in_name => return Err(Bad),
+                    '{' if !spec && self.at(1) == Some('{') => {
+                        text.push('{');
+                        self.pos += 2;
+                    }
+                    '{' => {
+                        flush(&mut text, &mut parts)?;
+                        self.field(raw, quote, triple, depth, &mut parts)?;
+                    }
+                    '}' if in_name => {
+                        in_name = false;
+                        text.push('}');
+                        self.pos += 1;
+                    }
+                    '}' if spec => break,
+                    '}' if self.at(1) == Some('}') => {
+                        text.push('}');
+                        self.pos += 2;
+                    }
+                    '}' => return Err(Bad),
+                    '\\' => match self.at(1) {
+                        None => return Err(Bad),
+                        Some('{' | '}') => {
+                            text.push('\\');
+                            self.pos += 1;
+                        }
+                        Some('N') if !raw && self.at(2) == Some('{') => {
+                            in_name = true;
+                            text.extend(['\\', 'N', '{']);
+                            self.pos += 3;
+                        }
+                        Some(escaped) => {
+                            text.extend(['\\', escaped]);
+                            self.pos += 2;
+                        }
+                    },
+                    _ => {
+                        text.push(c);
+                        self.pos += 1;
+                    }
+                }
             }
-            Ok(E::Tuple(items))
+            flush(&mut text, &mut parts)?;
+            Ok(join_parts(parts))
         }
 
-        fn star_expression(&mut self) -> R<E> {
-            if self.op("*", "*")? {
-                return Ok(E::Starred(Box::new(self.binary(0)?)));
+        /// One `{expression[=][!conversion][:spec]}` of an f-string; `self.pos` is at its `{`.
+        fn field(&mut self, raw: bool, quote: char, triple: bool, depth: usize, parts: &mut Vec<FPart>) -> R<()> {
+            // CPython's MAX_EXPR_NESTING: a spec inside a spec inside a spec is the last.
+            if depth >= 3 || self.brackets.len() >= MAX_BRACKETS || self.peeked.is_some() {
+                return Err(Bad);
+            }
+            self.pos += 1;
+            self.brackets.push('{');
+            self.fields.push(self.brackets.len());
+            let start = self.pos;
+            let value = if self.op()? == "yield" { self.yield_expr()? } else { self.star_expressions()? };
+            let debug = self.eat("=")?;
+            self.op()?;
+            let shown: String = self.src[start..self.tok_start].iter().collect();
+            let mut conversion = None;
+            if self.eat("!")? {
+                // The conversion comes at once after the `!`.
+                if self.at(0).is_some_and(|c| c.is_whitespace()) {
+                    return Err(Bad);
+                }
+                conversion = match self.name()?.as_str() {
+                    "s" => Some('s'),
+                    "r" => Some('r'),
+                    "a" => Some('a'),
+                    _ => return Err(Bad),
+                };
+            }
+            let mut spec = None;
+            if self.op()? == "SPEC" {
+                self.next()?;
+                spec = Some(self.fstring_parts(raw, quote, triple, true, depth + 1)?);
+            }
+            self.expect("}")?;
+            self.fields.pop();
+            if debug {
+                // `{x=}` shows its own source, then the value, with repr unless told otherwise.
+                parts.push(FPart::Literal(Some(shown)));
+                if conversion.is_none() && spec.is_none() {
+                    conversion = Some('r');
+                }
+            }
+            parts.push(FPart::Field(Box::new(Field { value, conversion, spec })));
+            Ok(())
+        }
+
+        // ---- grammar ----
+
+        /// `expressions` or, with `starred`, `star_expressions`: one, or a tuple.
+        fn expressions(&mut self, starred: bool) -> R<Expr> {
+            let first = self.star_expression(starred)?;
+            if self.op()? != "," {
+                return Ok(first);
+            }
+            let mut elts = vec![first];
+            while self.eat(",")? {
+                if !can_start_expression(self.op()?, starred) {
+                    break;
+                }
+                elts.push(self.star_expression(starred)?);
+            }
+            Ok(Expr::Tuple(elts))
+        }
+
+        fn star_expressions(&mut self) -> R<Expr> {
+            self.expressions(true)
+        }
+
+        fn star_expression(&mut self, starred: bool) -> R<Expr> {
+            if starred && self.eat("*")? {
+                return Ok(Expr::Starred(Box::new(self.binary(1)?)));
             }
             self.expression()
         }
 
-        fn star_named_expression(&mut self) -> R<E> {
-            if self.op("*", "*")? {
-                return Ok(E::Starred(Box::new(self.binary(0)?)));
+        fn yield_expr(&mut self) -> R<Expr> {
+            self.expect("yield")?;
+            if self.eat("from")? {
+                return Ok(Expr::YieldFrom(Box::new(self.expression()?)));
             }
-            self.named_expression()
-        }
-
-        /// `NAME ':=' expression | expression !':='`
-        fn named_expression(&mut self) -> R<E> {
-            let start = self.pos;
-            if let Some(name) = self.ident()? {
-                if self.tok(":=")? {
-                    return Ok(E::NamedExpr(Box::new(E::Name(name)), Box::new(self.expression()?)));
-                }
+            if can_start_expression(self.op()?, true) {
+                return Ok(Expr::Yield(Some(Box::new(self.star_expressions()?))));
             }
-            self.pos = start;
-            let e = self.expression()?;
-            if self.tok(":=")? { Err(()) } else { Ok(e) }
+            Ok(Expr::Yield(None))
         }
 
-        fn expression(&mut self) -> R<E> {
-            self.deeper(|p| {
-                if p.kw("lambda")? {
-                    return p.lambda();
-                }
-                let body = p.disjunction()?;
-                if !p.kw("if")? {
-                    return Ok(body);
-                }
-                let test = p.disjunction()?;
-                if !p.kw("else")? {
-                    return Err(());
-                }
-                Ok(E::IfExp(Box::new([body, test, p.expression()?])))
-            })
+        fn expression(&mut self) -> R<Expr> {
+            if self.op()? == "lambda" {
+                return self.lambda();
+            }
+            let body = self.disjunction()?;
+            if !self.eat("if")? {
+                return Ok(body);
+            }
+            let test = self.disjunction()?;
+            self.expect("else")?;
+            self.nest()?;
+            let orelse = self.expression()?;
+            self.nesting -= 1;
+            Ok(Expr::IfExp(Box::new([body, test, orelse])))
         }
 
-        fn lambda(&mut self) -> R<E> {
-            let mut params = Params::default();
-            let (mut defaulted, mut slashed, mut bare_star, mut any) = (false, false, false, false);
-            while !self.colon()? {
-                if params.var_keyword.is_some() {
-                    return Err(());
+        /// `named_expression`, and whether it was `name := value`.
+        fn named(&mut self) -> R<(Expr, bool)> {
+            let before = self.consumed;
+            let target = self.expression()?;
+            if self.op()? != ":=" {
+                return Ok((target, false));
+            }
+            match target {
+                Expr::Name(name) if self.consumed == before + 1 => {
+                    self.next()?;
+                    Ok((Expr::Named(name, Box::new(self.expression()?)), true))
                 }
-                if self.tok("**")? {
-                    params.var_keyword = Some(self.name()?);
-                } else if self.tok("*")? {
-                    if params.star {
-                        return Err(());
-                    }
-                    params.star = true;
-                    params.var_positional = self.ident()?;
-                    bare_star = params.var_positional.is_none();
-                } else if self.tok("/")? {
-                    if slashed || params.star || !any {
-                        return Err(());
-                    }
-                    slashed = true;
-                    params.positional_only = std::mem::take(&mut params.plain);
-                } else {
-                    let name = self.name()?;
-                    let default = if self.op("=", "=")? { Some(self.expression()?) } else { None };
-                    if params.star {
-                        bare_star = false;
-                        params.keyword_only.push((name, default));
-                    } else {
-                        if default.is_none() && defaulted {
-                            return Err(());
-                        }
-                        defaulted = default.is_some();
-                        params.plain.push((name, default));
-                    }
-                }
-                any = true;
-                if !self.tok(",")? {
-                    if !self.colon()? {
-                        return Err(());
-                    }
+                _ => Err(Bad),
+            }
+        }
+
+        /// `star_named_expression`, and whether it may stand where a plain expression must:
+        /// not `*x`, not `name := value`.
+        fn star_named(&mut self) -> R<(Expr, bool)> {
+            if self.eat("*")? {
+                return Ok((Expr::Starred(Box::new(self.binary(1)?)), false));
+            }
+            let (value, walrus) = self.named()?;
+            Ok((value, !walrus))
+        }
+
+        /// The rest of a display after its first element, through `close`.
+        fn rest(&mut self, first: Expr, close: &str) -> R<Vec<Expr>> {
+            let mut elts = vec![first];
+            while self.eat(",")? {
+                if self.op()? == close {
                     break;
                 }
+                elts.push(self.star_named()?.0);
             }
-            // A bare `*` needs a named parameter after it; at the top of an f-string field the
-            // colon starts the format spec, so the lambda has no body.
-            if bare_star || self.field {
-                return Err(());
-            }
-            Ok(E::Lambda(Box::new(params), Box::new(self.expression()?)))
+            self.expect(close)?;
+            Ok(elts)
         }
 
-        fn disjunction(&mut self) -> R<E> {
+        fn disjunction(&mut self) -> R<Expr> {
             let first = self.conjunction()?;
+            if self.op()? != "or" {
+                return Ok(first);
+            }
             let mut values = vec![first];
-            while self.kw("or")? {
+            while self.eat("or")? {
                 values.push(self.conjunction()?);
             }
-            Ok(if values.len() == 1 { values.remove(0) } else { E::BoolOp("or", values) })
+            Ok(Expr::Bool("or", values))
         }
 
-        fn conjunction(&mut self) -> R<E> {
+        fn conjunction(&mut self) -> R<Expr> {
             let first = self.inversion()?;
+            if self.op()? != "and" {
+                return Ok(first);
+            }
             let mut values = vec![first];
-            while self.kw("and")? {
+            while self.eat("and")? {
                 values.push(self.inversion()?);
             }
-            Ok(if values.len() == 1 { values.remove(0) } else { E::BoolOp("and", values) })
+            Ok(Expr::Bool("and", values))
         }
 
-        fn inversion(&mut self) -> R<E> {
-            if self.kw("not")? {
-                return self.deeper(|p| Ok(E::UnaryOp("not", Box::new(p.inversion()?))));
+        fn inversion(&mut self) -> R<Expr> {
+            if !self.eat("not")? {
+                return self.comparison();
             }
-            let left = self.binary(0)?;
+            self.nest()?;
+            let operand = self.inversion()?;
+            self.nesting -= 1;
+            Ok(Expr::Unary("not", Box::new(operand)))
+        }
+
+        fn comparison(&mut self) -> R<Expr> {
+            let left = self.binary(1)?;
             let mut rest = Vec::new();
             loop {
-                let op = if self.tok("==")? {
-                    "=="
-                } else if self.tok("!=")? {
-                    "!="
-                } else if self.tok("<=")? {
-                    "<="
-                } else if self.tok(">=")? {
-                    ">="
-                } else if self.op("<", "<")? {
-                    "<"
-                } else if self.op(">", ">")? {
-                    ">"
-                } else if self.kw("in")? {
-                    "in"
-                } else if self.kw("not")? {
-                    if !self.kw("in")? {
-                        return Err(());
+                let op = match self.op()? {
+                    "is" => {
+                        self.next()?;
+                        if self.eat("not")? { "is not" } else { "is" }
                     }
-                    "not in"
-                } else if self.kw("is")? {
-                    if self.kw("not")? { "is not" } else { "is" }
-                } else {
-                    break;
+                    "not" => {
+                        self.next()?;
+                        self.expect("in")?;
+                        "not in"
+                    }
+                    op @ ("==" | "!=" | "<" | "<=" | ">" | ">=" | "in") => {
+                        self.next()?;
+                        op
+                    }
+                    _ => break,
                 };
-                rest.push((op, self.binary(0)?));
+                rest.push((op, self.binary(1)?));
             }
-            Ok(if rest.is_empty() { left } else { E::Compare(Box::new(left), rest) })
+            Ok(if rest.is_empty() { left } else { Expr::Compare(Box::new(left), rest) })
         }
 
-        /// `|`, `^`, `&`, shifts, sums and terms, each left-associative, loosest first.
-        fn binary(&mut self, level: usize) -> R<E> {
-            const LEVELS: [&[(&str, &str)]; 6] =
-                [&[("|", "")], &[("^", "")], &[("&", "")], &[("<<", ""), (">>", "")], &[("+", ""), ("-", "")], &[("*", "*"), ("//", ""), ("/", ""), ("%", ""), ("@", "")]];
-            if level == LEVELS.len() {
-                return self.factor();
-            }
-            let mut left = self.binary(level + 1)?;
-            'more: loop {
-                for &(op, longer) in LEVELS[level] {
-                    if self.op(op, longer)? {
-                        self.link()?;
-                        left = E::BinOp(Box::new(left), op, Box::new(self.binary(level + 1)?));
-                        continue 'more;
-                    }
-                }
-                return Ok(left);
-            }
-        }
-
-        fn factor(&mut self) -> R<E> {
-            for op in ["+", "-", "~"] {
-                if self.tok(op)? {
-                    return self.deeper(|p| Ok(E::UnaryOp(op, Box::new(p.factor()?))));
-                }
-            }
-            let awaited = self.kw("await")?;
-            let mut e = self.primary()?;
-            if awaited {
-                e = E::Await(Box::new(e));
-            }
-            if self.tok("**")? {
-                e = self.deeper(|p| Ok(E::BinOp(Box::new(e), "**", Box::new(p.factor()?))))?;
-            }
-            Ok(e)
-        }
-
-        fn primary(&mut self) -> R<E> {
-            let mut e = self.atom()?;
+        /// `bitwise_or` down to `term`, by precedence: every level is left-associative.
+        fn binary(&mut self, min: u8) -> R<Expr> {
+            let mut left = self.factor()?;
+            let mut chain = 0;
             loop {
-                if self.op(".", ".0123456789")? {
-                    e = E::Attribute(Box::new(e), self.name()?);
-                } else if self.tok("(")? {
-                    let field = self.open()?;
-                    let (positional, keywords) = self.arguments()?;
-                    self.close(")", field)?;
-                    e = E::Call(Box::new(e), positional, keywords);
-                } else if self.tok("[")? {
-                    let field = self.open()?;
-                    let slice = self.slices()?;
-                    self.close("]", field)?;
-                    e = E::Subscript(Box::new(e), Box::new(slice));
-                } else {
-                    return Ok(e);
+                let op = self.op()?;
+                let level = match op {
+                    "|" => 1,
+                    "^" => 2,
+                    "&" => 3,
+                    "<<" | ">>" => 4,
+                    "+" | "-" => 5,
+                    "*" | "/" | "//" | "%" | "@" => 6,
+                    _ => break,
+                };
+                if level < min {
+                    break;
                 }
-                self.link()?;
+                chain += 1;
+                if chain > MAX_CHAIN {
+                    return Err(Bad);
+                }
+                self.next()?;
+                let right = self.binary(level + 1)?;
+                left = Expr::Binary(Box::new(left), op, Box::new(right));
+            }
+            Ok(left)
+        }
+
+        fn factor(&mut self) -> R<Expr> {
+            let op = self.op()?;
+            if matches!(op, "+" | "-" | "~") {
+                self.next()?;
+                self.nest()?;
+                let operand = self.factor()?;
+                self.nesting -= 1;
+                return Ok(Expr::Unary(op, Box::new(operand)));
+            }
+            let base = if self.eat("await")? { Expr::Await(Box::new(self.primary()?)) } else { self.primary()? };
+            if !self.eat("**")? {
+                return Ok(base);
+            }
+            self.nest()?;
+            let exponent = self.factor()?;
+            self.nesting -= 1;
+            Ok(Expr::Binary(Box::new(base), "**", Box::new(exponent)))
+        }
+
+        fn primary(&mut self) -> R<Expr> {
+            let mut value = self.atom()?;
+            let mut chain = 0;
+            loop {
+                let op = self.op()?;
+                if !matches!(op, "." | "(" | "[") {
+                    return Ok(value);
+                }
+                chain += 1;
+                if chain > MAX_CHAIN {
+                    return Err(Bad);
+                }
+                self.next()?;
+                value = match op {
+                    "." => Expr::Attribute(Box::new(value), self.name()?),
+                    "(" => {
+                        let (args, keywords) = self.arguments()?;
+                        Expr::Call(Box::new(value), args, keywords)
+                    }
+                    _ => Expr::Subscript(Box::new(value), Box::new(self.slices()?)),
+                };
             }
         }
 
-        fn arguments(&mut self) -> R<(Vec<E>, Vec<(Option<String>, E)>)> {
-            let (mut positional, mut keywords) = (Vec::new(), Vec::new());
-            let mut unpacked = false;
-            while self.peek()? != Some(')') {
-                if self.tok("**")? {
-                    keywords.push((None, self.expression()?));
+        /// A call's arguments, after its `(` and through its `)`.
+        fn arguments(&mut self) -> R<(Vec<Expr>, Vec<(Option<String>, Expr)>)> {
+            let (mut args, mut keywords) = (Vec::new(), Vec::new());
+            let mut unpacked = false; // after `**x`, only keywords
+            while self.op()? != ")" {
+                if self.eat("**")? {
                     unpacked = true;
-                } else if self.tok("*")? {
+                    keywords.push((None, self.expression()?));
+                } else if self.eat("*")? {
                     if unpacked {
-                        return Err(());
+                        return Err(Bad);
                     }
-                    positional.push(E::Starred(Box::new(self.expression()?)));
+                    args.push(Expr::Starred(Box::new(self.expression()?)));
                 } else {
-                    let start = self.pos;
-                    let name = self.ident()?;
-                    if name.is_some() && self.op("=", "=")? {
-                        keywords.push((name, self.expression()?));
-                    } else if !keywords.is_empty() {
-                        return Err(());
-                    } else {
-                        self.pos = start;
-                        let e = self.named_expression()?;
-                        if self.peek_kw("for")? || self.peek_kw("async")? {
-                            // A bare generator expression is the only argument.
-                            if !positional.is_empty() {
-                                return Err(());
-                            }
-                            return Ok((vec![E::Comprehension("()", Box::new(e), self.clauses()?)], keywords));
+                    let before = self.consumed;
+                    let (value, walrus) = self.named()?;
+                    let bare_name = self.consumed == before + 1;
+                    match (self.op()?, value) {
+                        ("=", Expr::Name(name)) if bare_name => {
+                            self.next()?;
+                            keywords.push((Some(name), self.expression()?));
                         }
-                        positional.push(e);
+                        ("for" | "async", value) => {
+                            // A generator expression without its own brackets is the only argument.
+                            if !args.is_empty() || !keywords.is_empty() {
+                                return Err(Bad);
+                            }
+                            let generators = self.generators()?;
+                            self.expect(")")?;
+                            return Ok((vec![Expr::Comp(Comp::Generator, Box::new(value), generators)], keywords));
+                        }
+                        (_, value) => {
+                            let _ = walrus;
+                            if !keywords.is_empty() {
+                                return Err(Bad); // positional after keyword
+                            }
+                            args.push(value);
+                        }
                     }
                 }
-                if !self.tok(",")? {
+                if !self.eat(",")? {
                     break;
                 }
             }
-            Ok((positional, keywords))
+            self.expect(")")?;
+            Ok((args, keywords))
         }
 
-        fn slices(&mut self) -> R<E> {
-            let (mut items, mut tuple) = (Vec::new(), false);
+        /// A subscript, after its `[` and through its `]`.
+        fn slices(&mut self) -> R<Expr> {
+            let mut elts = Vec::new();
+            let mut tuple = false;
             loop {
-                if self.op("*", "*")? {
-                    items.push(E::Starred(Box::new(self.expression()?)));
+                if self.eat("*")? {
                     tuple = true;
+                    elts.push(Expr::Starred(Box::new(self.expression()?)));
                 } else {
-                    items.push(self.slice()?);
+                    let lower = if self.op()? == ":" { None } else { Some(self.named()?) };
+                    if self.op()? == ":" {
+                        if matches!(lower, Some((_, true))) {
+                            return Err(Bad);
+                        }
+                        self.next()?;
+                        let upper = if matches!(self.op()?, ":" | "," | "]") { None } else { Some(self.expression()?) };
+                        let step = if self.eat(":")? && !matches!(self.op()?, "," | "]") { Some(self.expression()?) } else { None };
+                        elts.push(Expr::Slice(Box::new([lower.map(|l| l.0), upper, step])));
+                    } else {
+                        elts.push(lower.ok_or(Bad)?.0);
+                    }
                 }
-                if !self.tok(",")? {
+                if !self.eat(",")? {
                     break;
                 }
                 tuple = true;
-                if self.peek()? == Some(']') {
+                if self.op()? == "]" {
                     break;
                 }
             }
-            Ok(if tuple { E::Tuple(items) } else { items.remove(0) })
+            self.expect("]")?;
+            Ok(if tuple { Expr::Tuple(elts) } else { elts.pop().ok_or(Bad)? })
         }
 
-        /// `[expression] ':' [expression] [':' [expression]] | named_expression`
-        fn slice(&mut self) -> R<E> {
-            let mut parts = [None, None, None];
-            if !self.colon()? {
-                let e = self.named_expression()?;
-                if matches!(e, E::NamedExpr(..)) || !self.colon()? {
-                    return Ok(e);
+        fn lambda(&mut self) -> R<Expr> {
+            self.expect("lambda")?;
+            let mut p = Params::default();
+            let (mut defaulted, mut star, mut slash, mut closed, mut bare_star) = (false, false, false, false, false);
+            while self.op()? != ":" {
+                if closed {
+                    return Err(Bad);
                 }
-                parts[0] = Some(e);
-            }
-            for i in 1..3 {
-                if !matches!(self.peek()?, Some(',' | ']' | ':')) {
-                    parts[i] = Some(self.expression()?);
+                match self.op()? {
+                    "*" if !star => {
+                        self.next()?;
+                        star = true;
+                        if self.op()? == "NAME" {
+                            p.vararg = Some(self.name()?);
+                        } else {
+                            bare_star = true; // named parameters must follow
+                        }
+                    }
+                    "**" if !bare_star => {
+                        self.next()?;
+                        p.kwarg = Some(self.name()?);
+                        closed = true;
+                    }
+                    "/" if !slash && !star && !p.args.is_empty() => {
+                        self.next()?;
+                        slash = true;
+                        p.posonly = std::mem::take(&mut p.args);
+                    }
+                    "NAME" => {
+                        let name = self.name()?;
+                        let default = if self.eat("=")? { Some(self.expression()?) } else { None };
+                        if star {
+                            bare_star = false;
+                            p.kwonly.push((name, default));
+                        } else {
+                            if default.is_none() && defaulted {
+                                return Err(Bad);
+                            }
+                            defaulted = default.is_some();
+                            p.args.push((name, default));
+                        }
+                    }
+                    _ => return Err(Bad),
                 }
-                if i == 2 || !self.colon()? {
+                if !self.eat(",")? {
                     break;
                 }
             }
-            Ok(E::Slice(Box::new(parts)))
+            if bare_star {
+                return Err(Bad);
+            }
+            self.expect(":")?;
+            self.nest()?;
+            let body = self.expression()?;
+            self.nesting -= 1;
+            Ok(Expr::Lambda(Box::new(p), Box::new(body)))
         }
 
-        /// `for_if_clauses`, with the target read as an expression and then checked, as CPython
-        /// did before its PEG parser.
-        fn clauses(&mut self) -> R<Vec<For>> {
-            let mut clauses = Vec::new();
+        /// `for_if_clauses`.
+        fn generators(&mut self) -> R<Vec<Generator>> {
+            let mut generators = Vec::new();
             loop {
-                let is_async = self.kw("async")?;
-                if !self.kw("for")? {
-                    return if is_async || clauses.is_empty() { Err(()) } else { Ok(clauses) };
+                let is_async = self.eat("async")?;
+                if !self.eat("for")? {
+                    return if is_async || generators.is_empty() { Err(Bad) } else { Ok(generators) };
                 }
-                let (mut targets, mut tuple) = (Vec::new(), false);
-                loop {
-                    let target = if self.op("*", "*")? { E::Starred(Box::new(self.binary(0)?)) } else { self.binary(0)? };
-                    if !assignable(&target) {
-                        return Err(());
+                let first = self.target()?;
+                let target = if self.op()? == "," {
+                    let mut elts = vec![first];
+                    while self.eat(",")? {
+                        if self.op()? == "in" {
+                            break;
+                        }
+                        elts.push(self.target()?);
                     }
-                    targets.push(target);
-                    if !self.tok(",")? {
-                        break;
-                    }
-                    tuple = true;
-                    if self.peek_kw("in")? {
-                        break;
-                    }
-                }
-                if !self.kw("in")? {
-                    return Err(());
-                }
-                let target = if tuple { E::Tuple(targets) } else { targets.remove(0) };
+                    Expr::Tuple(elts)
+                } else {
+                    first
+                };
+                self.expect("in")?;
                 let iter = self.disjunction()?;
                 let mut ifs = Vec::new();
-                while self.kw("if")? {
+                while self.eat("if")? {
                     ifs.push(self.disjunction()?);
                 }
-                clauses.push(For { is_async, target, iter, ifs });
+                generators.push(Generator { is_async, target, iter, ifs });
             }
         }
 
-        fn atom(&mut self) -> R<E> {
-            let Some(c) = self.peek()? else { return Err(()) };
-            match c {
-                '(' => {
-                    self.pos += 1;
-                    let field = self.open()?;
-                    let e = self.parenthesised()?;
-                    self.close(")", field)?;
-                    Ok(e)
+        /// `star_target`: read as a primary, then held to what can be assigned to.
+        fn target(&mut self) -> R<Expr> {
+            fn assignable(e: &Expr) -> bool {
+                match e {
+                    Expr::Name(_) | Expr::Attribute(..) | Expr::Subscript(..) => true,
+                    Expr::Tuple(elts) | Expr::List(elts) => elts.iter().all(|e| match e {
+                        Expr::Starred(inner) => !matches!(**inner, Expr::Starred(_)) && assignable(inner),
+                        other => assignable(other),
+                    }),
+                    _ => false,
                 }
-                '[' => {
-                    self.pos += 1;
-                    let field = self.open()?;
-                    let e = if self.peek()? == Some(']') {
-                        E::List(Vec::new())
-                    } else {
-                        let first = self.star_named_expression()?;
-                        if self.peek_kw("for")? || self.peek_kw("async")? {
-                            if matches!(first, E::Starred(_)) {
-                                return Err(());
-                            }
-                            E::Comprehension("[]", Box::new(first), self.clauses()?)
-                        } else {
-                            E::List(self.rest(first, ']')?)
+            }
+            let starred = self.eat("*")?;
+            let target = self.primary()?;
+            if !assignable(&target) {
+                return Err(Bad);
+            }
+            Ok(if starred { Expr::Starred(Box::new(target)) } else { target })
+        }
+
+        fn comprehension(&mut self, kind: Comp, elt: (Expr, bool), close: &str) -> R<Expr> {
+            if matches!(elt.0, Expr::Starred(_)) {
+                return Err(Bad);
+            }
+            let generators = self.generators()?;
+            self.expect(close)?;
+            Ok(Expr::Comp(kind, Box::new(elt.0), generators))
+        }
+
+        fn atom(&mut self) -> R<Expr> {
+            let op = self.op()?;
+            if op == "STR" {
+                return self.strings();
+            }
+            match (op, self.next()?) {
+                (_, Tok::Name(name)) => Ok(Expr::Name(name)),
+                (_, Tok::Num(value)) => Ok(Expr::Const(value)),
+                ("None", _) => Ok(Expr::Const(Const::None)),
+                ("True", _) => Ok(Expr::Const(Const::True)),
+                ("False", _) => Ok(Expr::Const(Const::False)),
+                ("...", _) => Ok(Expr::Const(Const::Ellipsis)),
+                ("(", _) => {
+                    if self.eat(")")? {
+                        return Ok(Expr::Tuple(Vec::new()));
+                    }
+                    if self.op()? == "yield" {
+                        let value = self.yield_expr()?;
+                        self.expect(")")?;
+                        return Ok(value);
+                    }
+                    let first = self.star_named()?;
+                    match self.op()? {
+                        "for" | "async" => self.comprehension(Comp::Generator, first, ")"),
+                        "," => Ok(Expr::Tuple(self.rest(first.0, ")")?)),
+                        _ if matches!(first.0, Expr::Starred(_)) => Err(Bad),
+                        _ => {
+                            self.expect(")")?;
+                            Ok(first.0)
                         }
-                    };
-                    self.close("]", field)?;
-                    Ok(e)
-                }
-                '{' => {
-                    self.pos += 1;
-                    let field = self.open()?;
-                    let e = self.braced()?;
-                    self.close("}", field)?;
-                    Ok(e)
-                }
-                '0'..='9' => self.number(),
-                '.' if self.at(1).is_some_and(|d| d.is_ascii_digit()) => self.number(),
-                '.' if self.looking("...") => {
-                    self.pos += 3;
-                    Ok(E::Constant(C::Ellipsis))
-                }
-                '"' | '\'' => self.strings(),
-                _ => {
-                    let Some(word) = self.word()? else { return Err(()) };
-                    if matches!(self.at(word.chars().count()), Some('"' | '\'')) && string_prefix(&word) {
-                        return self.strings();
                     }
-                    let constant = match word.as_str() {
-                        "None" => C::None,
-                        "True" => C::True,
-                        "False" => C::False,
-                        _ => return Ok(E::Name(self.name()?)),
-                    };
-                    self.pos += word.len();
-                    Ok(E::Constant(constant))
                 }
+                ("[", _) => {
+                    if self.eat("]")? {
+                        return Ok(Expr::List(Vec::new()));
+                    }
+                    let first = self.star_named()?;
+                    match self.op()? {
+                        "for" | "async" => self.comprehension(Comp::List, first, "]"),
+                        _ => Ok(Expr::List(self.rest(first.0, "]")?)),
+                    }
+                }
+                ("{", _) => self.braces(),
+                _ => Err(Bad),
             }
         }
 
-        /// The other items of a list, tuple or set after its first, up to the closing bracket.
-        fn rest(&mut self, first: E, close: char) -> R<Vec<E>> {
-            let mut items = vec![first];
-            while self.tok(",")? && self.peek()? != Some(close) {
-                items.push(self.star_named_expression()?);
+        /// A dict, a set or their comprehensions, after the `{`.
+        fn braces(&mut self) -> R<Expr> {
+            let mut items = Vec::new();
+            if self.eat("}")? {
+                return Ok(Expr::Dict(items));
             }
-            Ok(items)
-        }
-
-        /// After `(`: a tuple, a group, a generator expression or a yield.
-        fn parenthesised(&mut self) -> R<E> {
-            if self.peek()? == Some(')') {
-                return Ok(E::Tuple(Vec::new()));
-            }
-            if self.kw("yield")? {
-                return self.yielded(")");
-            }
-            let first = self.star_named_expression()?;
-            let starred = matches!(first, E::Starred(_));
-            if self.peek_kw("for")? || self.peek_kw("async")? {
-                return if starred { Err(()) } else { Ok(E::Comprehension("()", Box::new(first), self.clauses()?)) };
-            }
-            if self.peek()? == Some(',') {
-                return Ok(E::Tuple(self.rest(first, ')')?));
-            }
-            if starred { Err(()) } else { Ok(first) }
-        }
-
-        /// After `yield`.
-        fn yielded(&mut self, ends: &str) -> R<E> {
-            if self.kw("from")? {
-                return Ok(E::YieldFrom(Box::new(self.expression()?)));
-            }
-            if self.peek()?.is_none_or(|c| ends.contains(c)) {
-                return Ok(E::Yield(None));
-            }
-            Ok(E::Yield(Some(Box::new(self.expressions(true, ends)?))))
-        }
-
-        /// After `{`: a dict, a set, or a comprehension of either.
-        fn braced(&mut self) -> R<E> {
-            if self.peek()? == Some('}') {
-                return Ok(E::Dict(Vec::new()));
-            }
-            let mut pairs = Vec::new();
-            if self.tok("**")? {
-                pairs.push((None, self.binary(0)?));
+            if self.eat("**")? {
+                items.push((None, self.binary(1)?));
             } else {
-                let first = self.star_named_expression()?;
-                if matches!(first, E::Starred(_) | E::NamedExpr(..)) || !self.colon()? {
-                    if self.peek_kw("for")? || self.peek_kw("async")? {
-                        return if matches!(first, E::Starred(_)) { Err(()) } else { Ok(E::Comprehension("{}", Box::new(first), self.clauses()?)) };
-                    }
-                    return Ok(E::Set(self.rest(first, '}')?));
+                let first = self.star_named()?;
+                match self.op()? {
+                    ":" if first.1 => {}
+                    ":" => return Err(Bad),
+                    "for" | "async" => return self.comprehension(Comp::Set, first, "}"),
+                    _ => return Ok(Expr::Set(self.rest(first.0, "}")?)),
                 }
+                self.next()?;
                 let value = self.expression()?;
-                if self.peek_kw("for")? || self.peek_kw("async")? {
-                    return Ok(E::DictComp(Box::new((first, value)), self.clauses()?));
+                if matches!(self.op()?, "for" | "async") {
+                    let generators = self.generators()?;
+                    self.expect("}")?;
+                    return Ok(Expr::DictComp(Box::new((first.0, value)), generators));
                 }
-                pairs.push((Some(first), value));
+                items.push((Some(first.0), value));
             }
-            while self.tok(",")? && self.peek()? != Some('}') {
-                if self.tok("**")? {
-                    pairs.push((None, self.binary(0)?));
+            while self.eat(",")? {
+                if self.op()? == "}" {
+                    break;
+                }
+                if self.eat("**")? {
+                    items.push((None, self.binary(1)?));
                 } else {
                     let key = self.expression()?;
-                    if !self.colon()? {
-                        return Err(());
-                    }
-                    pairs.push((Some(key), self.expression()?));
+                    self.expect(":")?;
+                    items.push((Some(key), self.expression()?));
                 }
-            }
-            Ok(E::Dict(pairs))
-        }
-
-        fn digits(&mut self, radix: u32) -> bool {
-            let start = self.pos;
-            while self.cur().is_some_and(|c| c.is_digit(radix)) {
-                self.pos += 1;
-            }
-            self.pos > start
-        }
-
-        /// CPython's `tok_decimal_tail`: digits, with single underscores between them.
-        fn decimal_tail(&mut self) -> R<()> {
-            loop {
-                self.digits(10);
-                if self.cur() != Some('_') {
-                    return Ok(());
-                }
-                self.pos += 1;
-                if !self.cur().is_some_and(|c| c.is_ascii_digit()) {
-                    return Err(());
-                }
-            }
-        }
-
-        /// CPython's `verify_end_of_number`: a keyword may follow a number directly, a name may not.
-        fn end_of_number(&self) -> R<()> {
-            let keyword = ["and", "else", "for", "if", "in", "is", "or", "not"].iter().any(|k| self.looking(k));
-            if !keyword && self.cur().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') { Err(()) } else { Ok(()) }
-        }
-
-        fn number(&mut self) -> R<E> {
-            let start = self.pos;
-            let radix = match (self.cur(), self.at(1).map(|c| c.to_ascii_lowercase())) {
-                (Some('0'), Some('x')) => 16,
-                (Some('0'), Some('o')) => 8,
-                (Some('0'), Some('b')) => 2,
-                _ => 10,
-            };
-            if radix != 10 {
-                self.pos += 2;
-                loop {
-                    if self.cur() == Some('_') {
-                        self.pos += 1;
-                    }
-                    if !self.digits(radix) {
-                        return Err(());
-                    }
-                    if self.cur() != Some('_') {
-                        break;
-                    }
-                }
-                self.end_of_number()?;
-                let digits = self.text(start + 2, self.pos).replace('_', "");
-                return Ok(E::Constant(C::Int(to_decimal(&digits, radix))));
-            }
-            let mut float = false;
-            let mut leading_zero = false;
-            if self.cur() == Some('0') {
-                self.pos += 1;
-                loop {
-                    if self.cur() == Some('_') {
-                        self.pos += 1;
-                        if !self.cur().is_some_and(|c| c.is_ascii_digit()) {
-                            return Err(());
-                        }
-                    }
-                    if self.cur() != Some('0') {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                if self.cur().is_some_and(|c| c.is_ascii_digit()) {
-                    leading_zero = true;
-                    self.decimal_tail()?;
-                }
-            } else if self.cur() != Some('.') {
-                self.decimal_tail()?;
-            }
-            if self.cur() == Some('.') {
-                float = true;
-                self.pos += 1;
-                if self.cur().is_some_and(|c| c.is_ascii_digit()) {
-                    self.decimal_tail()?;
-                }
-            }
-            let mut imaginary = false;
-            if matches!(self.cur(), Some('e' | 'E')) {
-                let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-                if digit(self.at(1)) || (matches!(self.at(1), Some('+' | '-')) && digit(self.at(2))) {
-                    float = true;
-                    self.pos += 2;
-                    self.decimal_tail()?;
-                } else if matches!(self.at(1), Some('+' | '-')) {
-                    return Err(());
-                }
-            }
-            if matches!(self.cur(), Some('j' | 'J')) {
-                imaginary = true;
-                self.pos += 1;
-            }
-            let text = self.text(start, self.pos - usize::from(imaginary)).replace('_', "");
-            self.end_of_number()?;
-            if imaginary || float {
-                let x: f64 = text.parse().map_err(|_| ())?;
-                return Ok(E::Constant(if imaginary { C::Imaginary(x) } else { C::Float(x) }));
-            }
-            // `012` is an error; `00` is zero. More than 4300 digits is a SyntaxError.
-            if leading_zero || text.len() > 4300 {
-                return Err(());
-            }
-            let digits = text.trim_start_matches('0');
-            Ok(E::Constant(C::Int(Some(if digits.is_empty() { "0" } else { digits }.to_string()))))
-        }
-
-        /// One or more adjacent string literals, joined as Python joins them.
-        fn strings(&mut self) -> R<E> {
-            let (mut pieces, mut bytes, mut text, mut any_f, mut u, mut lossy) = (Vec::new(), Vec::new(), 0, false, false, false);
-            loop {
-                let prefix = match self.word()? {
-                    Some(word) if matches!(self.at(word.chars().count()), Some('"' | '\'')) && string_prefix(&word) => word.to_ascii_lowercase(),
-                    None if matches!(self.cur(), Some('"' | '\'')) => String::new(),
-                    _ => break,
-                };
-                self.pos += prefix.len();
-                let quote = self.cur().expect("a quote");
-                let triple = self.at(1) == Some(quote) && self.at(2) == Some(quote);
-                self.pos += if triple { 3 } else { 1 };
-                let raw = prefix.contains('r');
-                if prefix.contains('f') {
-                    any_f = true;
-                    pieces.extend(self.fstring(quote, triple, raw, false)?);
-                    text += 1;
-                    continue;
-                }
-                let mut body = Vec::new();
-                loop {
-                    let c = self.cur().ok_or(())?;
-                    self.pos += 1;
-                    if c == '\\' {
-                        body.extend([c, self.cur().ok_or(())?]);
-                        self.pos += 1;
-                    } else if c == quote && (!triple || self.looking(&String::from_iter([quote, quote]))) {
-                        self.pos += if triple { 2 } else { 0 };
-                        break;
-                    } else if c == '\n' && !triple {
-                        return Err(());
-                    } else {
-                        body.push(c);
-                    }
-                }
-                if prefix.contains('b') {
-                    if !body.iter().all(char::is_ascii) {
-                        return Err(());
-                    }
-                    let decoded = if raw { body.iter().collect() } else { unescape(&body, true)?.0 };
-                    bytes.extend(decoded.chars().map(|c| c as u8));
-                    bytes.push(0);
-                    bytes.pop();
-                    if text > 0 {
-                        return Err(());
-                    }
-                    text = usize::MAX;
-                    continue;
-                }
-                if text == usize::MAX {
-                    return Err(());
-                }
-                u |= text == 0 && prefix == "u";
-                text += 1;
-                let (decoded, surrogate) = if raw { (body.iter().collect(), false) } else { unescape(&body, false)? };
-                lossy |= surrogate;
-                pieces.push(F::Text(decoded));
-            }
-            if text == usize::MAX {
-                return Ok(E::Constant(C::Bytes(bytes)));
-            }
-            // Adjacent text joins; an f-string anywhere makes the whole a JoinedStr.
-            let mut joined: Vec<F> = Vec::new();
-            for piece in pieces {
-                match (joined.last_mut(), piece) {
-                    (_, F::Text(t)) if t.is_empty() => {}
-                    (Some(F::Text(last)), F::Text(t)) => last.push_str(&t),
-                    (_, piece) => joined.push(piece),
-                }
-            }
-            if any_f {
-                return Ok(E::JoinedStr(joined));
-            }
-            let s = match joined.pop() {
-                Some(F::Text(s)) => s,
-                _ => String::new(),
-            };
-            Ok(E::Constant(C::Str { s, u, lossy }))
-        }
-
-        /// The inside of an f-string (PEP 701) up to its closing quote, or of a format spec up
-        /// to the `}` that ends its field.
-        fn fstring(&mut self, quote: char, triple: bool, raw: bool, spec: bool) -> R<Vec<F>> {
-            let (mut pieces, mut text) = (Vec::new(), Vec::new());
-            let closing = String::from_iter(std::iter::repeat_n(quote, if triple { 3 } else { 1 }));
-            loop {
-                let c = self.cur().ok_or(())?;
-                let end = if spec { c == '}' } else { self.looking(&closing) };
-                let field = c == '{' && (spec || self.at(1) != Some('{'));
-                if end || field {
-                    let decoded: String = if raw { text.iter().collect() } else { unescape(&text, false)?.0 };
-                    if !decoded.is_empty() {
-                        pieces.push(F::Text(decoded));
-                    }
-                    text.clear();
-                    if end {
-                        self.pos += if spec { 0 } else { closing.len() };
-                        return Ok(pieces);
-                    }
-                    self.pos += 1;
-                    pieces.extend(self.replacement_field(quote, triple, raw)?);
-                    continue;
-                }
-                self.pos += 1;
-                match c {
-                    '\n' if !triple => return Err(()),
-                    _ if spec && self.pos > 0 && self.s[self.pos - 1..].starts_with(&closing.chars().collect::<Vec<_>>()) => return Err(()),
-                    '\\' => {
-                        let next = self.cur().ok_or(())?;
-                        if !raw && next == 'N' && self.at(1) == Some('{') {
-                            text.push(c);
-                            while self.cur() != Some('}') {
-                                text.push(self.cur().ok_or(())?);
-                                self.pos += 1;
-                            }
-                        } else if next == '{' || next == '}' {
-                            // A backslash before a brace is a backslash; the brace is still a brace.
-                            text.extend(if raw { "\\" } else { "\\\\" }.chars());
-                        } else {
-                            text.extend([c, next]);
-                            self.pos += 1;
-                        }
-                    }
-                    '{' => {
-                        text.push(c);
-                        self.pos += 1;
-                    }
-                    '}' if self.cur() == Some('}') => {
-                        text.push(c);
-                        self.pos += 1;
-                    }
-                    '}' => return Err(()),
-                    _ => text.push(c),
-                }
-            }
-        }
-
-        /// After the `{` of a replacement field: the expression, `=`, `!r`, `:spec`, `}`.
-        fn replacement_field(&mut self, quote: char, triple: bool, raw: bool) -> R<Vec<F>> {
-            let start = self.pos;
-            self.brackets += 1;
-            if self.brackets > BRACKETS {
-                return Err(());
-            }
-            let outer = std::mem::replace(&mut self.field, true);
-            let value = if self.kw("yield")? { self.yielded("}!:=")? } else { self.expressions(true, "}!:=")? };
-            let mut pieces = Vec::new();
-            let debug = self.op("=", "=")?;
-            if debug {
-                self.skip()?;
-                pieces.push(F::Text(self.text(start, self.pos)));
-            }
-            let mut conversion = None;
-            if self.tok("!")? {
-                conversion = self.cur().filter(|c| "sra".contains(*c) && !self.at(1).is_some_and(word_char));
-                if conversion.is_none() {
-                    return Err(());
-                }
-                self.pos += 1;
-            }
-            let mut spec = None;
-            if self.tok(":")? {
-                spec = Some(self.fstring(quote, triple, raw, true)?);
             }
             self.expect("}")?;
-            self.brackets -= 1;
-            self.field = outer;
-            if debug && conversion.is_none() && spec.is_none() {
-                conversion = Some('r');
-            }
-            pieces.push(F::Field { value: Box::new(value), conversion, spec });
-            Ok(pieces)
+            Ok(Expr::Dict(items))
         }
-    }
 
-    /// A numeral in base 2, 8 or 16 as decimal digits; None past the 4300 Python will print.
-    fn to_decimal(digits: &str, radix: u32) -> Option<String> {
-        if digits.len() > 14400 {
-            return None;
-        }
-        let mut limbs: Vec<u32> = vec![0];
-        for d in digits.chars() {
-            let mut carry = d.to_digit(radix).expect("a digit of the radix");
-            for limb in &mut limbs {
-                let v = *limb * radix + carry;
-                *limb = v % 1_000_000;
-                carry = v / 1_000_000;
+        /// Adjacent string literals are one: all bytes, or all text, an f-string if any is.
+        fn strings(&mut self) -> R<Expr> {
+            let mut tokens = Vec::new();
+            while self.op()? == "STR" {
+                if let Tok::Str(token) = self.next()? {
+                    tokens.push(token);
+                }
             }
-            if carry > 0 {
-                limbs.push(carry);
+            let bytes = tokens.iter().filter(|t| matches!(t, StrTok::Bytes(_))).count();
+            if bytes == tokens.len() {
+                let all = tokens.into_iter().flat_map(|t| if let StrTok::Bytes(b) = t { b } else { Vec::new() }).collect();
+                return Ok(Expr::Const(Const::Bytes(all)));
             }
-        }
-        let mut out = limbs.pop().expect("one limb").to_string();
-        for limb in limbs.iter().rev() {
-            out += &format!("{limb:06}");
-        }
-        (out.len() <= 4300).then_some(out)
-    }
-
-    /// A string or bytes literal's escapes. The flag is set when a `\u` or `\U` escape named a
-    /// lone surrogate, which is U+FFFD in the result.
-    fn unescape(body: &[char], bytes: bool) -> R<(String, bool)> {
-        let (mut out, mut lossy, mut i) = (String::new(), false, 0);
-        let hex = |from: usize, len: usize| -> R<u32> {
-            let digits: String = body.get(from..from + len).ok_or(())?.iter().collect();
-            if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(());
+            if bytes > 0 {
+                return Err(Bad);
             }
-            u32::from_str_radix(&digits, 16).map_err(|_| ())
-        };
-        while i < body.len() {
-            let c = body[i];
-            i += 1;
-            if c != '\\' {
-                out.push(c);
-                continue;
+            let u_prefix = matches!(tokens.first(), Some(StrTok::Text { u_prefix: true, .. }));
+            let formatted = tokens.iter().any(|t| matches!(t, StrTok::F(_)));
+            let mut parts = Vec::new();
+            for token in tokens {
+                match token {
+                    StrTok::Text { value, .. } => parts.push(FPart::Literal(value)),
+                    StrTok::F(inner) => parts.extend(inner),
+                    StrTok::Bytes(_) => {}
+                }
             }
-            let e = body[i];
-            i += 1;
-            let code = match e {
-                '\n' => continue,
-                '\\' | '\'' | '"' => e as u32,
-                'a' => 7,
-                'b' => 8,
-                'f' => 12,
-                'n' => 10,
-                'r' => 13,
-                't' => 9,
-                'v' => 11,
-                '0'..='7' => {
-                    let mut value = e.to_digit(8).expect("octal");
-                    for _ in 0..2 {
-                        let Some(d) = body.get(i).and_then(|d| d.to_digit(8)) else { break };
-                        value = value * 8 + d;
-                        i += 1;
-                    }
-                    if bytes { value & 0xff } else { value }
-                }
-                'x' => {
-                    i += 2;
-                    hex(i - 2, 2)?
-                }
-                'u' if !bytes => {
-                    i += 4;
-                    hex(i - 4, 4)?
-                }
-                'U' if !bytes => {
-                    i += 8;
-                    hex(i - 8, 8)?
-                }
-                'N' if !bytes => {
-                    let end = (i..body.len()).find(|&j| body[j] == '}').ok_or(())?;
-                    if body[i] != '{' {
-                        return Err(());
-                    }
-                    let name: String = body[i + 1..end].iter().collect();
-                    i = end + 1;
-                    unicode_names2::character(&name).ok_or(())? as u32
-                }
-                _ => {
-                    out.push('\\');
-                    e as u32
-                }
+            let mut parts = join_parts(parts);
+            if formatted {
+                return Ok(Expr::JoinedStr(parts));
+            }
+            let value = match parts.pop() {
+                Some(FPart::Literal(value)) => value,
+                _ => Some(String::new()),
             };
-            match char::from_u32(code) {
-                Some(c) => out.push(c),
-                None if code <= 0xdfff => {
-                    lossy = true;
-                    out.push('\u{fffd}');
-                }
-                None => return Err(()),
-            }
-        }
-        Ok((out, lossy))
-    }
-
-    /// What a `for` may assign to.
-    fn assignable(e: &E) -> bool {
-        match e {
-            E::Name(_) | E::Attribute(..) | E::Subscript(..) => true,
-            E::Starred(inner) => !matches!(**inner, E::Starred(_)) && assignable(inner),
-            E::Tuple(items) | E::List(items) => items.iter().all(assignable),
-            _ => false,
+            Ok(Expr::Const(Const::Str { value, u_prefix }))
         }
     }
 
-    /// The call `node` is, if it is one `_pythonic` reads: a plain or dotted callee, keyword
-    /// arguments only, every value a literal. None is one unread call.
-    pub fn call(node: &E) -> Option<Call> {
-        let E::Call(callee, positional, keywords) = node else { return None };
-        if !matches!(**callee, E::Name(_) | E::Attribute(..)) || !positional.is_empty() {
+    // ---- a call out of the tree ----
+
+    /// What `_pythonic` makes of one element: a call to a name or an attribute, with keyword
+    /// arguments only, whose values `ast.literal_eval` reads and JSON can hold. Python counts
+    /// every other element as unread; where it raises instead (see the module's notes), so do we.
+    pub fn call(node: &Expr) -> Option<Call> {
+        let Expr::Call(func, args, keywords) = node else { return None };
+        if !matches!(**func, Expr::Name(_) | Expr::Attribute(..)) || !args.is_empty() {
             return None;
         }
-        // Python builds a dict keyed by name (None for `**`), then json.dumps writes None as "null".
-        let mut dict: Vec<(Option<&str>, Value)> = Vec::new();
-        for (name, e) in keywords {
-            let v = literal(e)?;
-            match dict.iter_mut().find(|(k, _)| *k == name.as_deref()) {
-                Some(item) => item.1 = v,
-                None => dict.push((name.as_deref(), v)),
+        // A dict keyed by `keyword.arg`: a repeated name keeps its first place and its last value,
+        // and `**x` has the key None, which `json.dumps` writes as "null".
+        let mut by_name: Vec<(Option<&str>, Literal)> = Vec::new();
+        for (name, value) in keywords {
+            let value = literal(value).ok()?;
+            match by_name.iter_mut().find(|(seen, _)| *seen == name.as_deref()) {
+                Some(slot) => slot.1 = value,
+                None => by_name.push((name.as_deref(), value)),
             }
         }
-        let arguments: Map<String, Value> = dict.into_iter().map(|(k, v)| (k.unwrap_or("null").to_string(), v)).collect();
-        Some(Call { name: unparse(callee)?, arguments })
+        let mut arguments = Map::new();
+        for (name, value) in by_name {
+            arguments.insert(name.unwrap_or("null").to_string(), json(value)?);
+        }
+        let mut name = String::new();
+        unparse(func, TEST, &mut name).ok()?;
+        Some(Call { name, arguments })
     }
 
-    /// A dict key before `json.dumps` turns it into a string: Python keeps `1`, `1.0` and `True`
-    /// as one key, the first one written.
-    enum Key {
+    /// A value `ast.literal_eval` returns and `json.dumps` can write.
+    enum Literal {
         None,
-        Str(String),
-        /// Negative, the digits, and what json.dumps writes (`true` for True).
-        Int(bool, String, String),
+        Bool(bool),
+        Int { negative: bool, digits: String },
         Float(f64),
+        Str(String),
+        /// A list or a tuple.
+        Sequence(Vec<Literal>),
+        Dict(Vec<(Literal, Literal)>),
     }
 
-    impl Key {
-        fn same(&self, other: &Key) -> bool {
-            let whole = |x: f64, negative: bool, digits: &str| x.is_finite() && x.fract() == 0.0 && format!("{:.0}", x.abs()) == digits && (x < 0.0) == negative;
-            match (self, other) {
-                (Key::None, Key::None) => true,
-                (Key::Str(a), Key::Str(b)) => a == b,
-                (Key::Int(n, a, _), Key::Int(m, b, _)) => n == m && a == b,
-                (Key::Float(a), Key::Float(b)) => a == b,
-                (Key::Int(n, a, _), Key::Float(x)) | (Key::Float(x), Key::Int(n, a, _)) => whole(*x, *n, a),
-                _ => false,
-            }
-        }
-    }
-
-    /// `+` or `-` on a number, as `ast.literal_eval` allows it.
-    fn signed(e: &E) -> (bool, &E) {
-        match e {
-            E::UnaryOp(op @ ("+" | "-"), operand) if matches!(**operand, E::Constant(C::Int(_) | C::Float(_))) => (*op == "-", operand),
-            _ => (false, e),
-        }
-    }
-
-    /// None where Python raises: a key that does not hash (TypeError), or that json.dumps
-    /// refuses (a tuple, bytes, a complex number, infinity).
-    fn key(e: &E) -> Option<Key> {
-        let (negative, e) = signed(e);
-        let E::Constant(c) = e else { return None };
-        Some(match c {
-            C::None => Key::None,
-            C::True => Key::Int(false, "1".into(), "true".into()),
-            C::False => Key::Int(false, "0".into(), "false".into()),
-            C::Int(digits) => {
-                let digits = digits.as_ref()?;
-                let negative = negative && digits != "0";
-                Key::Int(negative, digits.clone(), format!("{}{digits}", if negative { "-" } else { "" }))
-            }
-            C::Float(x) if x.is_finite() => Key::Float(if negative { -x } else { *x }),
-            C::Str { s, lossy: false, .. } => Key::Str(s.clone()),
-            _ => return None,
-        })
-    }
-
-    /// `ast.literal_eval`, then what `json.dumps` writes for the value. None where literal_eval
-    /// raises ValueError (not a literal: unread in Python too) and where Python has no answer
-    /// because json.dumps raises: a set, bytes, a complex number, `...`, an infinite float, a
-    /// lone surrogate, an integer of more than 4300 digits. Those are unread here.
-    fn literal(e: &E) -> Option<Value> {
-        let (negative, e) = signed(e);
-        Some(match e {
-            E::Constant(c) => match c {
-                C::None => Value::Null,
-                C::True => Value::Bool(true),
-                C::False => Value::Bool(false),
-                C::Int(digits) => int_value(negative, digits.as_ref()?)?,
-                C::Float(x) => Number::from_f64(if negative { -x } else { *x })?.into(),
-                C::Str { s, lossy: false, .. } => Value::String(s.clone()),
-                _ => return None,
+    /// `ast.literal_eval`, failing as well where it returns what JSON cannot hold: a set, bytes,
+    /// a complex number, `...`, a dict key that is not None, a bool, a number or a string.
+    fn literal(e: &Expr) -> R<Literal> {
+        Ok(match e {
+            Expr::Const(Const::None) => Literal::None,
+            Expr::Const(Const::True) => Literal::Bool(true),
+            Expr::Const(Const::False) => Literal::Bool(false),
+            Expr::Const(Const::Int(digits)) => Literal::Int { negative: false, digits: digits.clone() },
+            Expr::Const(Const::Float(f)) => Literal::Float(*f),
+            Expr::Const(Const::Str { value: Some(s), .. }) => Literal::Str(s.clone()),
+            Expr::Unary(sign @ ("+" | "-"), operand) => match &**operand {
+                Expr::Const(Const::Int(digits)) => Literal::Int { negative: *sign == "-" && digits != "0", digits: digits.clone() },
+                Expr::Const(Const::Float(f)) => Literal::Float(if *sign == "-" { -f } else { *f }),
+                _ => return Err(Bad),
             },
-            E::Tuple(items) | E::List(items) => Value::Array(items.iter().map(literal).collect::<Option<_>>()?),
-            E::Dict(pairs) => {
-                let mut dict: Vec<(Key, Value)> = Vec::new();
-                for (k, v) in pairs {
-                    let (k, v) = (key(k.as_ref()?)?, literal(v)?);
-                    match dict.iter_mut().find(|(other, _)| other.same(&k)) {
-                        Some(item) => item.1 = v,
-                        None => dict.push((k, v)),
+            Expr::Tuple(elts) | Expr::List(elts) => Literal::Sequence(elts.iter().map(literal).collect::<R<_>>()?),
+            Expr::Dict(items) => {
+                let mut dict: Vec<(Literal, Literal)> = Vec::new();
+                for (key, value) in items {
+                    let key = literal(key.as_ref().ok_or(Bad)?)?;
+                    let value = literal(value)?;
+                    let hash = key_identity(&key).ok_or(Bad)?;
+                    match dict.iter_mut().find(|(seen, _)| key_identity(seen).as_ref() == Some(&hash)) {
+                        Some(slot) => slot.1 = value,
+                        None => dict.push((key, value)),
                     }
                 }
-                let mut object = Map::new();
-                for (k, v) in dict {
-                    let text = match k {
-                        Key::None => "null".to_string(),
-                        Key::Str(s) => s,
-                        Key::Int(_, _, text) => text,
-                        Key::Float(x) => float_repr(x),
-                    };
-                    object.insert(text, v);
-                }
-                Value::Object(object)
+                Literal::Dict(dict)
             }
-            _ => return None,
+            _ => return Err(Bad),
         })
     }
 
-    // `ast._Precedence`.
-    const NAMED: u8 = 1;
-    const TUPLE: u8 = 2;
-    const YIELD: u8 = 3;
-    const TEST: u8 = 4;
-    const OR: u8 = 5;
-    const AND: u8 = 6;
-    const NOT: u8 = 7;
-    const CMP: u8 = 8;
-    const EXPR: u8 = 9;
-    const FACTOR: u8 = 15;
-    const POWER: u8 = 16;
-    const AWAIT: u8 = 17;
-    const ATOM: u8 = 18;
-
-    const QUOTES: [&str; 4] = ["'", "\"", "\"\"\"", "'''"];
-
-    /// `ast.unparse(e)`. None where Python raises: an integer it will not print.
-    fn unparse(e: &E) -> Option<String> {
-        let mut u = Unparser { out: String::new(), failed: false };
-        u.write(e, TEST);
-        (!u.failed).then_some(u.out)
+    /// What makes two dict keys the same key in Python: `1`, `1.0` and `True` are one key.
+    /// `None` for a key JSON cannot write.
+    fn key_identity(key: &Literal) -> Option<String> {
+        Some(match key {
+            Literal::None => "None".to_string(),
+            Literal::Str(s) => format!("'{s}"),
+            Literal::Bool(b) => u8::from(*b).to_string(),
+            Literal::Int { negative, digits } => format!("{}{digits}", if *negative { "-" } else { "" }),
+            Literal::Float(f) if f.fract() == 0.0 && f.is_finite() => {
+                if *f == 0.0 { "0".to_string() } else { format!("{f:.0}") }
+            }
+            Literal::Float(f) => format!("f{f:e}"),
+            Literal::Sequence(_) | Literal::Dict(_) => return None,
+        })
     }
 
+    /// What `json.dumps` writes for the value, as a `serde_json` value.
+    fn json(value: Literal) -> Option<Value> {
+        Some(match value {
+            Literal::None => Value::Null,
+            Literal::Bool(b) => Value::Bool(b),
+            Literal::Int { negative, digits } => Value::Number(int_number(negative, &digits)?),
+            Literal::Float(f) => Value::Number(Number::from_f64(f)?),
+            Literal::Str(s) => Value::String(s),
+            Literal::Sequence(items) => Value::Array(items.into_iter().map(json).collect::<Option<_>>()?),
+            Literal::Dict(items) => {
+                let mut map = Map::new();
+                for (key, value) in items {
+                    // Keys become strings the way `json.dumps` writes them.
+                    let key = match key {
+                        Literal::Str(s) => s,
+                        Literal::None => "null".to_string(),
+                        Literal::Bool(b) => b.to_string(),
+                        Literal::Int { negative, digits } if digits.len() <= MAX_INT_DIGITS => format!("{}{digits}", if negative { "-" } else { "" }),
+                        Literal::Float(f) if f.is_finite() => float_repr(f, true),
+                        _ => return None,
+                    };
+                    map.insert(key, json(value)?);
+                }
+                Value::Object(map)
+            }
+        })
+    }
+
+    // ---- repr ----
+
+    /// `repr(float)`: the shortest digits that read back, in exponent form below 1e-4 and from 1e16.
+    /// A complex number's parts are written the same way without the `.0` (`dot_zero` false).
+    fn float_repr(f: f64, dot_zero: bool) -> String {
+        if f.is_nan() {
+            return "nan".to_string();
+        }
+        let sign = if f.is_sign_negative() { "-" } else { "" };
+        if f.is_infinite() {
+            return format!("{sign}inf");
+        }
+        let scientific = format!("{:e}", f.abs());
+        let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let digits = mantissa.replace('.', "");
+        let tail = if dot_zero { ".0" } else { "" };
+        let body = if !(-4..16).contains(&exponent) {
+            let fraction = if digits.len() > 1 { format!(".{}", &digits[1..]) } else { String::new() };
+            format!("{}{fraction}e{}{:02}", &digits[..1], if exponent < 0 { '-' } else { '+' }, exponent.abs())
+        } else if exponent < 0 {
+            format!("0.{}{digits}", "0".repeat((-exponent - 1) as usize))
+        } else if digits.len() as i32 <= exponent + 1 {
+            format!("{digits}{}{tail}", "0".repeat((exponent + 1) as usize - digits.len()))
+        } else {
+            format!("{}.{}", &digits[..(exponent + 1) as usize], &digits[(exponent + 1) as usize..])
+        };
+        format!("{sign}{body}")
+    }
+
+    /// `str.isprintable()` for one character.
     fn printable(c: char) -> bool {
-        c == ' ' || !UNPRINTABLE.is_match(c.encode_utf8(&mut [0; 4]))
+        c == ' '
+            || !matches!(
+                get_general_category(c),
+                G::Control | G::Format | G::Surrogate | G::PrivateUse | G::Unassigned | G::LineSeparator | G::ParagraphSeparator | G::SpaceSeparator
+            )
     }
 
-    /// One character as `repr` and the `unicode_escape` codec write it when they escape it.
-    fn escaped(c: char) -> String {
+    /// What `repr` and the `unicode_escape` codec write for a character they do not show as it is.
+    fn escape(c: char, out: &mut String) {
         match c {
-            '\\' => "\\\\".to_string(),
-            '\n' => "\\n".to_string(),
-            '\r' => "\\r".to_string(),
-            '\t' => "\\t".to_string(),
-            c if (c as u32) < 0x100 => format!("\\x{:02x}", c as u32),
-            c if (c as u32) < 0x10000 => format!("\\u{:04x}", c as u32),
-            c => format!("\\U{:08x}", c as u32),
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push_str(&format!("\\U{:08x}", c as u32)),
         }
     }
 
@@ -1827,7 +2094,7 @@ mod py {
                 out.push('\\');
                 out.push(c);
             } else if c == '\\' || !printable(c) {
-                out += &escaped(c);
+                escape(c, &mut out);
             } else {
                 out.push(c);
             }
@@ -1841,385 +2108,445 @@ mod py {
         let quote = if bytes.contains(&b'\'') && !bytes.contains(&b'"') { '"' } else { '\'' };
         let mut out = format!("b{quote}");
         for &b in bytes {
-            let c = b as char;
-            if c == quote {
+            if b as char == quote {
                 out.push('\\');
-                out.push(c);
-            } else if c == '\\' || !(' '..='~').contains(&c) {
-                out += &escaped(c);
+                out.push(quote);
+            } else if b == b'\\' || !(0x20..0x7f).contains(&b) {
+                escape(b as char, &mut out);
             } else {
-                out.push(c);
+                out.push(b as char);
             }
         }
         out.push(quote);
         out
     }
 
-    /// `_Unparser._str_literal_helper`: the text of a string literal with as few escapes as
-    /// possible, and the quotes that can hold it.
-    fn str_literal(string: &str, quotes: &[&'static str], escape_whitespace: bool) -> (String, Vec<&'static str>) {
-        let mut text = String::new();
-        for c in string.chars() {
-            if (!escape_whitespace && (c == '\n' || c == '\t')) || (c != '\\' && printable(c)) {
-                text.push(c);
-            } else {
-                text += &escaped(c);
+    // ---- ast.unparse ----
+
+    // `ast._Precedence`: a node is wrapped in brackets when its parent asks for more than it has.
+    const NAMED_EXPR: u8 = 1;
+    const TUPLE: u8 = 2;
+    const YIELD: u8 = 3;
+    const TEST: u8 = 4;
+    const OR: u8 = 5;
+    const AND: u8 = 6;
+    const NOT: u8 = 7;
+    const CMP: u8 = 8;
+    const EXPR: u8 = 9;
+    const ARITH: u8 = 13;
+    const TERM: u8 = 14;
+    const FACTOR: u8 = 15;
+    const POWER: u8 = 16;
+    const AWAIT: u8 = 17;
+    const ATOM: u8 = 18;
+
+    fn wrapped(wrap: bool, out: &mut String, body: impl FnOnce(&mut String) -> R<()>) -> R<()> {
+        if wrap {
+            out.push('(');
+        }
+        body(out)?;
+        if wrap {
+            out.push(')');
+        }
+        Ok(())
+    }
+
+    fn separated<T>(items: &[T], out: &mut String, mut write: impl FnMut(&T, &mut String) -> R<()>) -> R<()> {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            write(item, out)?;
+        }
+        Ok(())
+    }
+
+    /// `items_view`: a single item keeps its trailing comma.
+    fn tuple_items(elts: &[Expr], out: &mut String) -> R<()> {
+        separated(elts, out, |e, out| unparse(e, TEST, out))?;
+        if elts.len() == 1 {
+            out.push(',');
+        }
+        Ok(())
+    }
+
+    fn generators(generators: &[Generator], out: &mut String) -> R<()> {
+        for g in generators {
+            out.push_str(if g.is_async { " async for " } else { " for " });
+            unparse(&g.target, TUPLE, out)?;
+            out.push_str(" in ");
+            unparse(&g.iter, OR, out)?;
+            for test in &g.ifs {
+                out.push_str(" if ");
+                unparse(test, OR, out)?;
             }
         }
-        let mut possible: Vec<&'static str> = quotes.iter().copied().filter(|q| (q.len() == 3 || !text.contains('\n')) && !text.contains(q)).collect();
+        Ok(())
+    }
+
+    fn params(p: &Params, out: &mut String) -> R<()> {
+        let mut first = true;
+        let mut comma = |out: &mut String| {
+            if !std::mem::take(&mut first) {
+                out.push_str(", ");
+            }
+        };
+        let positional = p.posonly.iter().chain(&p.args);
+        for (index, (name, default)) in positional.enumerate() {
+            comma(out);
+            out.push_str(name);
+            if let Some(default) = default {
+                out.push('=');
+                unparse(default, TEST, out)?;
+            }
+            if index + 1 == p.posonly.len() {
+                out.push_str(", /");
+            }
+        }
+        if p.vararg.is_some() || !p.kwonly.is_empty() {
+            comma(out);
+            out.push('*');
+            out.push_str(p.vararg.as_deref().unwrap_or(""));
+        }
+        for (name, default) in &p.kwonly {
+            out.push_str(", ");
+            out.push_str(name);
+            if let Some(default) = default {
+                out.push('=');
+                unparse(default, TEST, out)?;
+            }
+        }
+        if let Some(kwarg) = &p.kwarg {
+            comma(out);
+            out.push_str("**");
+            out.push_str(kwarg);
+        }
+        Ok(())
+    }
+
+    fn constant(c: &Const, out: &mut String) -> R<()> {
+        match c {
+            Const::None => out.push_str("None"),
+            Const::True => out.push_str("True"),
+            Const::False => out.push_str("False"),
+            Const::Ellipsis => out.push_str("..."),
+            Const::Int(digits) if digits.len() > MAX_INT_DIGITS => return Err(Bad),
+            Const::Int(digits) => out.push_str(digits),
+            // An infinity is written as a literal that overflows to it.
+            Const::Float(f) => out.push_str(&float_repr(*f, true).replace("inf", "1e309")),
+            Const::Imaginary(f) => out.push_str(&(float_repr(*f, false).replace("inf", "1e309") + "j")),
+            Const::Str { value, u_prefix } => {
+                if *u_prefix {
+                    out.push('u');
+                }
+                out.push_str(&str_repr(value.as_deref().ok_or(Bad)?));
+            }
+            Const::Bytes(bytes) => out.push_str(&bytes_repr(bytes)),
+        }
+        Ok(())
+    }
+
+    /// `ast.unparse` of an expression whose parent set `level` for it.
+    fn unparse(e: &Expr, level: u8, out: &mut String) -> R<()> {
+        match e {
+            Expr::Name(name) => out.push_str(name),
+            Expr::Const(c) => constant(c, out)?,
+            Expr::JoinedStr(parts) => joined_str(parts, out)?,
+            Expr::Tuple(elts) => wrapped(elts.is_empty() || level > TUPLE, out, |out| tuple_items(elts, out))?,
+            Expr::List(elts) => {
+                out.push('[');
+                separated(elts, out, |e, out| unparse(e, TEST, out))?;
+                out.push(']');
+            }
+            Expr::Set(elts) => {
+                out.push('{');
+                separated(elts, out, |e, out| unparse(e, TEST, out))?;
+                out.push('}');
+            }
+            Expr::Dict(items) => {
+                out.push('{');
+                separated(items, out, |(key, value), out| match key {
+                    None => {
+                        out.push_str("**");
+                        unparse(value, EXPR, out)
+                    }
+                    Some(key) => {
+                        unparse(key, TEST, out)?;
+                        out.push_str(": ");
+                        unparse(value, TEST, out)
+                    }
+                })?;
+                out.push('}');
+            }
+            Expr::Starred(value) => {
+                out.push('*');
+                unparse(value, EXPR, out)?;
+            }
+            Expr::Unary(op, operand) => {
+                let own = if *op == "not" { NOT } else { FACTOR };
+                wrapped(level > own, out, |out| {
+                    out.push_str(op);
+                    if own == NOT {
+                        out.push(' ');
+                    }
+                    unparse(operand, own, out)
+                })?;
+            }
+            Expr::Binary(left, op, right) => {
+                let own = match *op {
+                    "|" => EXPR,
+                    "^" => EXPR + 1,
+                    "&" => EXPR + 2,
+                    "<<" | ">>" => EXPR + 3,
+                    "+" | "-" => ARITH,
+                    "**" => POWER,
+                    _ => TERM,
+                };
+                let (left_level, right_level) = if *op == "**" { (own + 1, own) } else { (own, own + 1) };
+                wrapped(level > own, out, |out| {
+                    unparse(left, left_level, out)?;
+                    out.push_str(&format!(" {op} "));
+                    unparse(right, right_level, out)
+                })?;
+            }
+            Expr::Bool(op, values) => {
+                let own = if *op == "or" { OR } else { AND };
+                wrapped(level > own, out, |out| {
+                    // Each value is asked for one level more than the one before it.
+                    for (i, value) in values.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(&format!(" {op} "));
+                        }
+                        unparse(value, (own as usize + 1 + i).min(ATOM as usize) as u8, out)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            Expr::Compare(left, rest) => wrapped(level > CMP, out, |out| {
+                unparse(left, CMP + 1, out)?;
+                for (op, right) in rest {
+                    out.push_str(&format!(" {op} "));
+                    unparse(right, CMP + 1, out)?;
+                }
+                Ok(())
+            })?,
+            Expr::IfExp(parts) => wrapped(level > TEST, out, |out| {
+                unparse(&parts[0], TEST + 1, out)?;
+                out.push_str(" if ");
+                unparse(&parts[1], TEST + 1, out)?;
+                out.push_str(" else ");
+                unparse(&parts[2], TEST, out)
+            })?,
+            Expr::Lambda(p, body) => wrapped(level > TEST, out, |out| {
+                out.push_str("lambda");
+                let mut written = String::new();
+                params(p, &mut written)?;
+                if !written.is_empty() {
+                    out.push(' ');
+                    out.push_str(&written);
+                }
+                out.push_str(": ");
+                unparse(body, TEST, out)
+            })?,
+            Expr::Named(name, value) => wrapped(level > NAMED_EXPR, out, |out| {
+                out.push_str(name);
+                out.push_str(" := ");
+                unparse(value, ATOM, out)
+            })?,
+            Expr::Await(value) => wrapped(level > AWAIT, out, |out| {
+                out.push_str("await ");
+                unparse(value, ATOM, out)
+            })?,
+            Expr::Yield(value) => wrapped(level > YIELD, out, |out| {
+                out.push_str("yield");
+                match value {
+                    Some(value) => {
+                        out.push(' ');
+                        unparse(value, ATOM, out)
+                    }
+                    None => Ok(()),
+                }
+            })?,
+            Expr::YieldFrom(value) => wrapped(level > YIELD, out, |out| {
+                out.push_str("yield from ");
+                unparse(value, ATOM, out)
+            })?,
+            Expr::Attribute(value, attr) => {
+                unparse(value, ATOM, out)?;
+                // `3.real` would not parse: an int (a bool is one) keeps a space before the dot.
+                if matches!(**value, Expr::Const(Const::Int(_) | Const::True | Const::False)) {
+                    out.push(' ');
+                }
+                out.push('.');
+                out.push_str(attr);
+            }
+            Expr::Subscript(value, slice) => {
+                unparse(value, ATOM, out)?;
+                out.push('[');
+                match &**slice {
+                    Expr::Tuple(elts) if !elts.is_empty() => tuple_items(elts, out)?,
+                    other => unparse(other, TEST, out)?,
+                }
+                out.push(']');
+            }
+            Expr::Slice(parts) => {
+                if let Some(lower) = &parts[0] {
+                    unparse(lower, TEST, out)?;
+                }
+                out.push(':');
+                if let Some(upper) = &parts[1] {
+                    unparse(upper, TEST, out)?;
+                }
+                if let Some(step) = &parts[2] {
+                    out.push(':');
+                    unparse(step, TEST, out)?;
+                }
+            }
+            Expr::Call(func, args, keywords) => {
+                unparse(func, ATOM, out)?;
+                out.push('(');
+                separated(args, out, |e, out| unparse(e, TEST, out))?;
+                if !args.is_empty() && !keywords.is_empty() {
+                    out.push_str(", ");
+                }
+                separated(keywords, out, |(name, value), out| {
+                    match name {
+                        Some(name) => out.push_str(&format!("{name}=")),
+                        None => out.push_str("**"),
+                    }
+                    unparse(value, TEST, out)
+                })?;
+                out.push(')');
+            }
+            Expr::Comp(kind, elt, gens) => {
+                let (open, close) = match kind {
+                    Comp::List => ('[', ']'),
+                    Comp::Set => ('{', '}'),
+                    Comp::Generator => ('(', ')'),
+                };
+                out.push(open);
+                unparse(elt, TEST, out)?;
+                generators(gens, out)?;
+                out.push(close);
+            }
+            Expr::DictComp(pair, gens) => {
+                out.push('{');
+                unparse(&pair.0, TEST, out)?;
+                out.push_str(": ");
+                unparse(&pair.1, TEST, out)?;
+                generators(gens, out)?;
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+
+    // ---- ast.unparse of an f-string ----
+
+    const QUOTES: [&str; 4] = ["'", "\"", "\"\"\"", "'''"];
+
+    /// `_write_fstring_inner`: one part as it is written between the quotes, before the quotes are chosen.
+    fn fstring_inner(part: &FPart, in_spec: bool, out: &mut String) -> R<()> {
+        match part {
+            FPart::Literal(text) => {
+                let mut text = text.as_deref().ok_or(Bad)?.replace('{', "{{").replace('}', "}}");
+                if in_spec {
+                    text = text.replace('\\', "\\\\").replace('\'', "\\'").replace('"', "\\\"").replace('\n', "\\n");
+                }
+                out.push_str(&text);
+            }
+            FPart::Field(field) => {
+                let mut value = String::new();
+                unparse(&field.value, OR, &mut value)?;
+                out.push('{');
+                if value.starts_with('{') {
+                    out.push(' '); // `{ {` so it is not read as an escaped brace
+                }
+                out.push_str(&value);
+                if let Some(conversion) = field.conversion {
+                    out.push('!');
+                    out.push(conversion);
+                }
+                if let Some(spec) = &field.spec {
+                    out.push(':');
+                    for part in spec {
+                        fstring_inner(part, true, out)?;
+                    }
+                }
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+
+    /// `_str_literal_helper` with `escape_special_whitespace=True`: the text escaped, and the
+    /// quotes it can sit between.
+    fn str_literal(text: &str, quotes: &[&'static str]) -> (String, Vec<&'static str>) {
+        let mut escaped = String::new();
+        for c in text.chars() {
+            if c == '\\' || !printable(c) {
+                escape(c, &mut escaped);
+            } else {
+                escaped.push(c);
+            }
+        }
+        let mut possible: Vec<&'static str> = quotes.iter().copied().filter(|q| !escaped.contains(q)).collect();
         if possible.is_empty() {
-            let repr = str_repr(string);
+            let repr = str_repr(text);
             let quote = quotes.iter().copied().find(|q| q.starts_with(&repr[..1])).unwrap_or(if repr.starts_with('"') { "\"" } else { "'" });
             return (repr[1..repr.len() - 1].to_string(), vec![quote]);
         }
-        if let Some(last) = text.chars().last() {
+        if let Some(last) = escaped.chars().last() {
+            // Prefer a quote that does not end the text.
             possible.sort_by_key(|q| q.starts_with(last));
             if possible[0].starts_with(last) {
-                text.insert(text.len() - 1, '\\');
+                escaped.insert(escaped.len() - last.len_utf8(), '\\');
             }
         }
-        (text, possible)
+        (escaped, possible)
     }
 
-    struct Unparser {
-        out: String,
-        failed: bool,
-    }
-
-    impl Unparser {
-        fn sub(&mut self, f: impl FnOnce(&mut Unparser)) -> String {
-            let mut u = Unparser { out: String::new(), failed: false };
-            f(&mut u);
-            self.failed |= u.failed;
-            u.out
+    /// `visit_JoinedStr`.
+    fn joined_str(parts: &[FPart], out: &mut String) -> R<()> {
+        let mut written = Vec::new();
+        for part in parts {
+            let mut text = String::new();
+            fstring_inner(part, false, &mut text)?;
+            written.push((text, matches!(part, FPart::Literal(_))));
         }
-
-        fn parens(&mut self, needed: bool, f: impl FnOnce(&mut Unparser)) {
-            self.out += if needed { "(" } else { "" };
-            f(self);
-            self.out += if needed { ")" } else { "" };
-        }
-
-        fn list(&mut self, items: &[E], precedence: u8) {
-            for (i, item) in items.iter().enumerate() {
-                self.out += if i > 0 { ", " } else { "" };
-                self.write(item, precedence);
+        let mut quotes: Vec<&'static str> = QUOTES.to_vec();
+        let mut chosen = Vec::new();
+        let mut fallback = false;
+        for (text, is_literal) in &written {
+            if *is_literal {
+                let (text, possible) = str_literal(text, &quotes);
+                if !possible.iter().any(|q| quotes.contains(q)) {
+                    fallback = true;
+                    break;
+                }
+                quotes = possible;
+                chosen.push(text);
+            } else {
+                if text.contains('\n') {
+                    quotes.retain(|q| q.len() == 3);
+                }
+                let fitting: Vec<&'static str> = quotes.iter().copied().filter(|q| !text.contains(q)).collect();
+                if !fitting.is_empty() {
+                    quotes = fitting;
+                }
+                chosen.push(text.clone());
             }
         }
-
-        /// `items_view`: a single item gets a trailing comma.
-        fn items(&mut self, items: &[E]) {
-            self.list(items, TEST);
-            self.out += if items.len() == 1 { "," } else { "" };
+        if fallback {
+            // No quote suits every part: repr each literal for single quotes, inside triple ones.
+            quotes = vec!["'''"];
+            chosen = written
+                .iter()
+                .map(|(text, is_literal)| if *is_literal { str_repr(&format!("\"{text}")).trim_start_matches("'\"").trim_end_matches('\'').to_string() } else { text.clone() })
+                .collect();
         }
-
-        fn constant(&mut self, c: &C) {
-            let float = |x: f64| float_repr(x).replace("inf", "1e309");
-            self.out += &match c {
-                C::None => "None".to_string(),
-                C::True => "True".to_string(),
-                C::False => "False".to_string(),
-                C::Ellipsis => "...".to_string(),
-                C::Int(Some(digits)) => digits.clone(),
-                C::Int(None) => {
-                    self.failed = true;
-                    String::new()
-                }
-                C::Float(x) => float(*x),
-                C::Imaginary(x) => {
-                    let real = float(*x);
-                    format!("{}j", real.strip_suffix(".0").unwrap_or(&real))
-                }
-                C::Str { s, u, .. } => format!("{}{}", if *u { "u" } else { "" }, str_repr(s)),
-                C::Bytes(bytes) => bytes_repr(bytes),
-            };
-        }
-
-        fn clauses(&mut self, clauses: &[For]) {
-            for clause in clauses {
-                self.out += if clause.is_async { " async for " } else { " for " };
-                self.write(&clause.target, TUPLE);
-                self.out += " in ";
-                self.write(&clause.iter, OR);
-                for test in &clause.ifs {
-                    self.out += " if ";
-                    self.write(test, OR);
-                }
-            }
-        }
-
-        fn param(&mut self, first: &mut bool, prefix: &str, name: &str, default: Option<&E>) {
-            self.out += if *first { "" } else { ", " };
-            *first = false;
-            self.out += prefix;
-            self.out += name;
-            if let Some(default) = default {
-                self.out += "=";
-                self.write(default, TEST);
-            }
-        }
-
-        fn params(&mut self, p: &Params) {
-            let mut first = true;
-            for (i, (name, default)) in p.positional_only.iter().chain(&p.plain).enumerate() {
-                self.param(&mut first, "", name, default.as_ref());
-                self.out += if i + 1 == p.positional_only.len() { ", /" } else { "" };
-            }
-            if p.star {
-                self.param(&mut first, "*", p.var_positional.as_deref().unwrap_or(""), None);
-            }
-            for (name, default) in &p.keyword_only {
-                self.param(&mut first, "", name, default.as_ref());
-            }
-            if let Some(name) = &p.var_keyword {
-                self.param(&mut first, "**", name, None);
-            }
-        }
-
-        /// `_write_fstring_inner`.
-        fn fstring_inner(&mut self, piece: &F, in_spec: bool) {
-            match piece {
-                F::Text(text) => {
-                    let mut text = text.replace('{', "{{").replace('}', "}}");
-                    if in_spec {
-                        text = text.replace('\\', "\\\\").replace('\'', "\\'").replace('"', "\\\"").replace('\n', "\\n");
-                    }
-                    self.out += &text;
-                }
-                F::Field { value, conversion, spec } => {
-                    let inner = self.sub(|u| u.write(value, OR));
-                    self.out += if inner.starts_with('{') { "{ " } else { "{" };
-                    self.out += &inner;
-                    if let Some(c) = conversion {
-                        self.out.push('!');
-                        self.out.push(*c);
-                    }
-                    if let Some(spec) = spec {
-                        self.out += ":";
-                        for piece in spec {
-                            self.fstring_inner(piece, true);
-                        }
-                    }
-                    self.out += "}";
-                }
-            }
-        }
-
-        /// `visit_JoinedStr`.
-        fn joined(&mut self, pieces: &[F]) {
-            let parts: Vec<(String, bool)> = pieces.iter().map(|p| (self.sub(|u| u.fstring_inner(p, false)), matches!(p, F::Text(_)))).collect();
-            let mut quotes: Vec<&'static str> = QUOTES.to_vec();
-            let mut written = Vec::new();
-            let mut fallback = false;
-            for (value, is_text) in &parts {
-                if *is_text {
-                    let (value, possible) = str_literal(value, &quotes, true);
-                    if !possible.iter().any(|q| quotes.contains(q)) {
-                        fallback = true;
-                        break;
-                    }
-                    quotes = possible;
-                    written.push(value);
-                } else {
-                    if value.contains('\n') {
-                        quotes.retain(|q| q.len() == 3);
-                    }
-                    let unused: Vec<&'static str> = quotes.iter().copied().filter(|q| !value.contains(q)).collect();
-                    if !unused.is_empty() {
-                        quotes = unused;
-                    }
-                    written.push(value.clone());
-                }
-            }
-            if fallback {
-                // No quote works for every part: repr, in triple single quotes.
-                quotes = vec!["'''"];
-                written = parts
-                    .iter()
-                    .map(|(value, is_text)| if *is_text { str_repr(&format!("\"{value}")).trim_start_matches("'\"").strip_suffix('\'').unwrap_or_default().to_string() } else { value.clone() })
-                    .collect();
-            }
-            let quote = quotes.first().copied().unwrap_or("'");
-            self.out += &format!("f{quote}{}{quote}", written.concat());
-        }
-
-        /// `_Unparser.traverse`, with the precedence the parent set for this node (`TEST` when
-        /// it set none).
-        fn write(&mut self, e: &E, precedence: u8) {
-            match e {
-                E::Name(name) => self.out += name,
-                E::Constant(c) => self.constant(c),
-                E::JoinedStr(pieces) => self.joined(pieces),
-                E::Tuple(items) => self.parens(items.is_empty() || precedence > TUPLE, |u| u.items(items)),
-                E::List(items) => {
-                    self.out += "[";
-                    self.list(items, TEST);
-                    self.out += "]";
-                }
-                E::Set(items) => {
-                    self.out += "{";
-                    self.list(items, TEST);
-                    self.out += "}";
-                }
-                E::Dict(pairs) => {
-                    self.out += "{";
-                    for (i, (key, value)) in pairs.iter().enumerate() {
-                        self.out += if i > 0 { ", " } else { "" };
-                        match key {
-                            Some(key) => {
-                                self.write(key, TEST);
-                                self.out += ": ";
-                                self.write(value, TEST);
-                            }
-                            None => {
-                                self.out += "**";
-                                self.write(value, EXPR);
-                            }
-                        }
-                    }
-                    self.out += "}";
-                }
-                E::Comprehension(brackets, element, clauses) => {
-                    self.out += &brackets[..1];
-                    self.write(element, TEST);
-                    self.clauses(clauses);
-                    self.out += &brackets[1..];
-                }
-                E::DictComp(pair, clauses) => {
-                    self.out += "{";
-                    self.write(&pair.0, TEST);
-                    self.out += ": ";
-                    self.write(&pair.1, TEST);
-                    self.clauses(clauses);
-                    self.out += "}";
-                }
-                E::BoolOp(op, values) => {
-                    let mine = if *op == "or" { OR } else { AND };
-                    self.parens(precedence > mine, |u| {
-                        for (i, value) in values.iter().enumerate() {
-                            if i > 0 {
-                                u.out += &format!(" {op} ");
-                            }
-                            u.write(value, (mine as usize + 1 + i).min(ATOM as usize) as u8);
-                        }
-                    });
-                }
-                E::BinOp(left, op, right) => {
-                    let mine = match *op {
-                        "|" => EXPR,
-                        "^" => 10,
-                        "&" => 11,
-                        "<<" | ">>" => 12,
-                        "+" | "-" => 13,
-                        "**" => POWER,
-                        _ => 14,
-                    };
-                    let (l, r) = if *op == "**" { (mine + 1, mine) } else { (mine, mine + 1) };
-                    self.parens(precedence > mine, |u| {
-                        u.write(left, l);
-                        u.out += &format!(" {op} ");
-                        u.write(right, r);
-                    });
-                }
-                E::UnaryOp(op, operand) => {
-                    let mine = if *op == "not" { NOT } else { FACTOR };
-                    self.parens(precedence > mine, |u| {
-                        u.out += op;
-                        u.out += if mine == NOT { " " } else { "" };
-                        u.write(operand, mine);
-                    });
-                }
-                E::Compare(left, rest) => self.parens(precedence > CMP, |u| {
-                    u.write(left, EXPR);
-                    for (op, right) in rest {
-                        u.out += &format!(" {op} ");
-                        u.write(right, EXPR);
-                    }
-                }),
-                E::IfExp(parts) => self.parens(precedence > TEST, |u| {
-                    u.write(&parts[0], OR);
-                    u.out += " if ";
-                    u.write(&parts[1], OR);
-                    u.out += " else ";
-                    u.write(&parts[2], TEST);
-                }),
-                E::Lambda(params, body) => self.parens(precedence > TEST, |u| {
-                    let params = u.sub(|u| u.params(params));
-                    u.out += "lambda";
-                    if !params.is_empty() {
-                        u.out += " ";
-                        u.out += &params;
-                    }
-                    u.out += ": ";
-                    u.write(body, TEST);
-                }),
-                E::NamedExpr(target, value) => self.parens(precedence > NAMED, |u| {
-                    u.write(target, ATOM);
-                    u.out += " := ";
-                    u.write(value, ATOM);
-                }),
-                E::Await(value) => self.parens(precedence > AWAIT, |u| {
-                    u.out += "await ";
-                    u.write(value, ATOM);
-                }),
-                E::Yield(value) => self.parens(precedence > YIELD, |u| {
-                    u.out += "yield";
-                    if let Some(value) = value {
-                        u.out += " ";
-                        u.write(value, ATOM);
-                    }
-                }),
-                E::YieldFrom(value) => self.parens(precedence > YIELD, |u| {
-                    u.out += "yield from ";
-                    u.write(value, ATOM);
-                }),
-                E::Call(callee, positional, keywords) => {
-                    self.write(callee, ATOM);
-                    self.out += "(";
-                    self.list(positional, TEST);
-                    for (i, (name, value)) in keywords.iter().enumerate() {
-                        self.out += if i > 0 || !positional.is_empty() { ", " } else { "" };
-                        match name {
-                            Some(name) => self.out += &format!("{name}="),
-                            None => self.out += "**",
-                        }
-                        self.write(value, TEST);
-                    }
-                    self.out += ")";
-                }
-                E::Attribute(value, name) => {
-                    self.write(value, ATOM);
-                    // `1.real` is not an attribute of 1; True and False are ints to Python.
-                    self.out += if matches!(**value, E::Constant(C::Int(_) | C::True | C::False)) { " ." } else { "." };
-                    self.out += name;
-                }
-                E::Subscript(value, slice) => {
-                    self.write(value, ATOM);
-                    self.out += "[";
-                    match &**slice {
-                        E::Tuple(items) if !items.is_empty() => self.items(items),
-                        slice => self.write(slice, TEST),
-                    }
-                    self.out += "]";
-                }
-                E::Starred(value) => {
-                    self.out += "*";
-                    self.write(value, EXPR);
-                }
-                E::Slice(parts) => {
-                    if let Some(lower) = &parts[0] {
-                        self.write(lower, TEST);
-                    }
-                    self.out += ":";
-                    if let Some(upper) = &parts[1] {
-                        self.write(upper, TEST);
-                    }
-                    if let Some(step) = &parts[2] {
-                        self.out += ":";
-                        self.write(step, TEST);
-                    }
-                }
-            }
-        }
+        let quote = quotes.first().ok_or(Bad)?;
+        out.push_str(&format!("f{quote}{}{quote}", chosen.concat()));
+        Ok(())
     }
 }
