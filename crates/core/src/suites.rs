@@ -119,7 +119,8 @@ pub fn load(spec: &str, limit: Option<usize>, tools: Option<&Path>, prompt: Opti
         tools: match given(tools) {
             Some(path) => json_file(path)?,
             None => source.json("tools.json")?,
-        },
+        }
+        .filter(|tools| !tools.is_null()),
         prompt: match given(prompt) {
             Some(path) => json_file(path)?,
             None => source.json("prompt.json")?,
@@ -127,14 +128,7 @@ pub fn load(spec: &str, limit: Option<usize>, tools: Option<&Path>, prompt: Opti
         .unwrap_or_else(|| json!({})),
     };
 
-    let mut rows = Vec::new();
-    for line in nonblank_lines(&text) {
-        match serde_json::from_str(line) {
-            Ok(Value::Object(r)) => rows.push(r),
-            Ok(_) => return Err(format!("{cases_path}: a case must be a JSON object")),
-            Err(e) => return Err(format!("{cases_path}: {e}")),
-        }
-    }
+    let mut rows: Vec<Value> = nonblank_lines(&text).map(serde_json::from_str).collect::<Result<_, _>>().map_err(|e| format!("{cases_path}: {e}"))?;
     // Evenly spaced, so every stratum of an ordered set is in.
     if let Some(limit) = limit.filter(|&n| n > 0 && n < rows.len()) {
         rows = (0..limit).map(|i| rows[i * rows.len() / limit].clone()).collect();
@@ -145,7 +139,7 @@ pub fn load(spec: &str, limit: Option<usize>, tools: Option<&Path>, prompt: Opti
 /// What every case of a suite shares.
 struct Suite {
     name: String,
-    /// tools.json or `--tools`; a case's own `tools` override it.
+    /// tools.json or `--tools`, unless it holds `null`; a case's own `tools` override it.
     tools: Option<Value>,
     /// prompt.json or `--prompt`: `system` and `preamble` go before each case's messages.
     prompt: Value,
@@ -154,7 +148,12 @@ struct Suite {
 }
 
 impl Suite {
-    fn case(&self, mut r: Map<String, Value>, cases_path: &str) -> Result<Case, String> {
+    /// One line of the cases file as a case. Python reads every line and looks only at the ones
+    /// `limit` keeps, so a line that is JSON and no object is an error only when it is kept.
+    fn case(&self, r: Value, cases_path: &str) -> Result<Case, String> {
+        let Value::Object(mut r) = r else {
+            return Err(format!("{cases_path}: a case must be a JSON object, not {r}"));
+        };
         let id = r.get("id").map_or("None".to_string(), py_str);
         let wrong = |what: &str| format!("{cases_path}: case {id}: {what}");
 
