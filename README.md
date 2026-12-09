@@ -15,7 +15,7 @@ and its chat template stay in Python, in a single script the binary starts when 
 |---|---|
 | Suites, call parser (Hermes JSON, LFM pythonic, XML parameters, Gemma 4), grader, report | Ported, same output as the Python capri |
 | Python half: prompt rendering and the unquantised reference (`python/capri_ref.py`) | Written, same prompts and rows as the Python capri |
-| `capri run`: GGUF engine through llama.cpp, row cache | In progress |
+| `capri run`: GGUF engine through llama.cpp, the reference through the Python half, row cache | Working, same decisions as the Python capri (see below) |
 | Phone runner, `.pte` files | Not ported yet |
 
 ## How the port is checked
@@ -29,6 +29,12 @@ reading the code.
 - **Generated inputs.** `tools/gen.py` builds inputs from the saved runs and damages them at
   random; `tools/diff.py eval` sends each one through both builds. On two seeds no one had used,
   all 63,666 answers across the eleven ported functions were the same.
+- **A real model.** LFM3 1.7B Q4_K_M, 170 cases, through the Python capri (llama-cpp-python) and
+  through `capri run`: the same prompt token count and the same calls on all 170 rows, and a
+  largest p(call) gap of 0.0003. Seven replies part ways in their wording, each at a step where the
+  leading tokens are within 0.03 of each other: the two builds carry different llama.cpp versions,
+  and greedy decoding is not bit-stable across them. `tools/compare_rows.py` and
+  `tools/near_tie.py` print this.
 - **Known differences** are written where the code decides them. The main one: an integer beyond
   64 bits in a call's arguments is kept as a float.
 
@@ -44,6 +50,20 @@ target/release/capri report --suite all --limit 40 \
   --rows LFM3-1.7B-Q4_K_M.gguf=tests/golden/lfm3/rows/LFM3-1.7B-Q4_K_M.gguf.jsonl \
   --out capri-out
 ```
+
+A full run needs the model file and, for the reference, a Python with transformers and torch:
+
+```bash
+capri run --reference LiquidAI/LFM3-1.7B --file LFM3-1.7B-Q4_K_M.gguf --limit 40 --python .venv/bin/python
+```
+
+It renders every case with the reference's chat template, runs the reference and each file
+greedily, keeps each engine's rows in `capri-out/<name>.jsonl` so a rerun generates only what is
+missing, and writes `report.md` and `report.json`. With `--prompts`, `--no-reference-run` and
+`--call-token`, Python is never started.
+
+llama.cpp comes from the `llama-cpp-2` crate, pinned to a commit of its repository: the newest
+release on crates.io does not know the LFM3 architecture yet.
 
 `capri report` grades rows that engines already wrote, such as the Python capri's row caches, and
 writes `report.md` and `report.json`. The shipped suites (`search`, `openweights` and three from
