@@ -32,7 +32,24 @@ SPLICE = ["<|tool_call_start|>", "<|tool_call_end|>", "<tool_call>", "</tool_cal
           "{1, 2}", "(1, 2)", "b'x'", "f'x'", "'a' 'b'", "...", "**k", "*a", "lambda: 0", "2+2", "x.y", "f()", "’", "“", "東京", "é",
           "\u00a0", "\u200b", "_", "\t"]
 WORDS = ["Canada", "CA", "U.S.", "3.5", "C++", "Jean-Luc Godard", "東京", "서울", "กรุงเทพ", "the", "a", "an", "São Paulo",
-         "naïve", "ß", "İstanbul", "x_y", "1,000", "’s", "“quoted”", "Ⅷ", "²", "١٢", "e\u0301", "\u00a0", "—", "ǅ", "Σας", "ΟΔΟΣ"]
+         "naïve", "ß", "İstanbul", "x_y", "1,000", "’s", "“quoted”", "Ⅷ", "²", "١٢", "e\u0301", "\u00a0", "—", "ǅ", "Σας", "ΟΔΟΣ",
+         "\x1c", "\u2028", "ſ", "K", "ı", "ẞ", "ᾈ", "ŉ", "½", "x\u0e31", "A\u00adΣ", "Σ\u0301.", "a_the", "the²", "an\u200ban", "5,000.50", "a’s"]
+
+
+# Claim patterns a suite could ship: each reaches a part of Python's `re` the shipped patterns do not
+# (look-behind, group references, classes and literals under re.I, inline flags, lazy and possessive
+# repeats). The last few are patterns `re` refuses, which Rust must refuse without crashing.
+CLAIMS = [
+    r"(?<![a-z])sure\b", r"\b(\w+) \1\b", r"(?P<w>\b\w{4}\b).*(?P=w)", r"^i\b", r"(?m)^\w+:$", r"(?s)<think>.*</think>",
+    "(?x) i \\s+ (have|did|can) \\s # then\n \\w+ed", r"\d{4}", r"\d+(?:\.\d+)?%", r"[a-z]+ly\b", r"[^\W\d_]{12,}", r"\bİstanbul\b",
+    r"istanbul", r"ı", r"\u212a", r"straße|STRASSE", r"ſ", r"[k-m]{2}", r"[^a-z\s]{3}", r"(?:the|a)\s+\S+?s\b", r"\w++\s",
+    r"(?>\w+)\d", r"(a)?(?(1)b|c)", r"i'?ve\Z", r"\.$", r"\A\s*i\b", r"[\]\-.]{2}", r"[]a-c]{3}", r"x{2,}|\{", r"a{,2}b",
+    r"\x41\101\0", r"(?i:Rome)|(?-i:Paris)", r"(?a)\w+é", r"(?a:\bcaf\b)", r"\bσ", r"ς\b", r"(?<=\d)(?=(\d{3})+\b)",
+    r"(?<!\S)-?\d", r"\B'\B", r"(?#note)search(?:ed|ing)?", r"[\w'-]+@", r"\s{2,}", r"[\d\s]+\Z", r"東京|서울", r"[一-龥]+",
+    r"[\u0e00-\u0e7f]+", r"(\w)\1", r"((a)|b)+\2", r"(?:(?:a|ab)(?:c|bcd))+d", r"(a*)*b", r"(a|b)*?c", r".{5,}?\.", r"e\u0301",
+    r"[A-Z][a-z]+ [A-Z][a-z]+", r"(?-i:I) (?:have|HAVE)", r"[[:alpha:]]", r"\W\D\S", r"[\D]{3}[\S][\W]", r"µ|ǆ", r"(?s:.)\Z",
+    r"a{2}{3}", r"(", r"(?<=a+)b", r"\8", r"[z-a]", r"a)", r"(?i)x(?m)", r"\q",
+]
 
 
 def rows():
@@ -100,7 +117,24 @@ def gen_args(rng, n):
         offered = {t["function"]["name"]: t["function"].get("parameters") for t in q["tools"]}
         for c in r["calls"]:
             calls.append((c["arguments"], offered.get(c["name"]), q))
-    values = [1, -2, 1.5, True, False, None, "", "x", "2024", [], ["a", 1], {}, {"k": "v"}, "Snow Leopards", "https://www.python.org/x", 10]
+    values = [1, -2, 1.5, True, False, None, "", "x", "2024", [], ["a", 1], {}, {"k": "v"}, "Snow Leopards", "https://www.python.org/x", 10,
+              3.0, -0.0, 1e16, 1e-05, 123456789012345678, 0.1, "it's", 'say "hi"', "a\u00a0b", ["x\u200by", "it's", 2.5, None, True, 'q"\'\n\\'],
+              {"k": ["v", {"n": 1.0}], "it's": False}, "กรุงเทพ", "東京", "İstanbul", "boxes", "notes/todo.md", "\U0001f600", ["\x7f\U000e0001"]]
+    # Schemas the shipped tools do not have: every keyword here changes what `jsonschema.validate` says.
+    schemas = [
+        {"type": "object", "properties": {"n": {"type": "integer"}, "query": {"type": "string", "minLength": 2, "maxLength": 5}}},
+        {"type": "object", "properties": {"n": {"type": "number", "minimum": 0, "exclusiveMaximum": 10}, "path": {"enum": [1, "x", True, None, [], {"k": "v"}]}}},
+        {"type": "object", "properties": {"extra": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True}}, "required": ["extra"]},
+        {"type": "object", "properties": {"extra": {"type": "object", "properties": {"k": {"type": "string"}}}, "n": {"type": ["integer", "null"]}}},
+        {"type": "object", "properties": {"query": {"type": "string", "pattern": "^[a-z]+$", "format": "email"}}, "additionalProperties": True},
+        {"$schema": "http://json-schema.org/draft-07/schema#", "type": "object", "properties": {"query": {"type": "string", "format": "date"}, "n": {"const": 1}}},
+        {"properties": {"n": {"type": "boolean"}, "path": {"type": "null"}, "extra": {"items": {"properties": {"k": {}}}}}, "minProperties": 1, "maxProperties": 2},
+        {"type": "object", "properties": {"n": {"type": "string"}, "query": {"anyOf": [{"type": "integer"}, {"type": "array", "maxItems": 1}]}}},
+        {"type": "object", "properties": {"n": {"type": "integer", "multipleOf": 2}, "query": {"not": {"type": "string"}}}, "additionalProperties": {"type": "number"}},
+        {"type": "object", "properties": {"n": {"type": "float"}}}, {"type": "object", "required": "query"}, {}, True, False, [], "object",
+        {"properties": {"n": True}}, {"properties": []},
+    ]
+    calls += [(args, schema, q) for schema in schemas for args, _, q in rng.sample(calls, 8)]
     wants = [q["args"] for q in (q for s in suites.SHIPPED for q in suites.load(s)) if q.get("args")]
     for args, schema, q in calls:
         yield "args_ok", [args, schema]
@@ -115,7 +149,7 @@ def gen_args(rng, n):
                 args[rng.choice(["qeury", "extra", "n", "query", "path"])] = rng.choice(values)
             elif k == 2 and args:
                 args[rng.choice(sorted(args))] = rng.choice(values)
-            elif schema and schema.get("properties"):
+            elif isinstance(schema, dict) and isinstance(schema.get("properties"), dict) and schema["properties"]:
                 args[rng.choice(sorted(schema["properties"]))] = rng.choice(values)
         if rng.random() < 0.5:
             yield "args_ok", [args, schema if rng.random() < 0.9 else None]
@@ -155,6 +189,13 @@ def gen_rows(rng, n):
                 r["calls"] = r["calls"] + [{"name": rng.choice(["web_search", "nope", "calc"]), "arguments": {"query": rng.choice(WORDS)}}]
         if rng.random() < 0.3:
             q = dict(q, answers=rng.sample(WORDS, 2))
+        if rng.random() < 0.3:
+            q = dict(q, claim=rng.choice(CLAIMS))
+            if rng.random() < 0.7:
+                r["calls"] = []
+            for _ in range(rng.randrange(3)):
+                i = rng.randrange(len(r["reply"]) + 1)
+                r["reply"] = r["reply"][:i] + rng.choice([" ", "", "\n"]) + rng.choice(WORDS + SPLICE) + rng.choice([" ", ""]) + r["reply"][i:]
         yield "grade_row", [q, r]
 
 
