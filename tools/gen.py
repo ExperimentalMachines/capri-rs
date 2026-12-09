@@ -2,7 +2,7 @@
 """Inputs for `tools/diff.py eval`: `{"fn", "args"}` lines built from the saved runs and the
 shipped suites, then damaged at random. Same seed, same lines.
 
-    tools/gen.py parse|text|args|rows|suite|markdown|all [--seed 0] [--n 5000] > input.jsonl
+    tools/gen.py parse|text|args|rows|suite|markdown|row|all [--seed 0] [--n 5000] > input.jsonl
 """
 import argparse, json, random, shutil, sys, tempfile
 from pathlib import Path
@@ -388,7 +388,38 @@ def gen_markdown(rng, n):
         yield "markdown", [r]
 
 
-KINDS = {"parse": gen_parse, "text": gen_text, "args": gen_args, "rows": gen_rows, "suite": gen_suite, "markdown": gen_markdown}
+def gen_row(rng, n):
+    """Generations cut from the saved replies: `run::row` and `run::decision_p` against `cli.run_engine`."""
+    all_rows = list(rows())
+    for _ in range(n):
+        q, r = rng.choice(all_rows)
+        text = r.get("raw") or r["reply"]
+        if rng.random() < 0.3:
+            text = damage(rng, text, FORMATS)
+        if rng.random() < 0.3:
+            text = rng.choice(["<think>", "<think>\nhm", "", " \n"]) + text[:50] + rng.choice(["</think>", "</think>\n\n", "", "\u2028"]) + text
+        pieces, i = [], 0
+        while i < len(text):
+            j = i + rng.choice([1, 1, 2, 3, 5, 8, 30])
+            pieces.append(text[i:j])
+            i = j
+        for _ in range(rng.randrange(3)):
+            pieces.insert(rng.randrange(len(pieces) + 1), rng.choice(["", " ", "\n", "<think>", "</think>", "\x1f", "a<think>b"]))
+        text = "".join(pieces)
+        stopped = rng.random() < 0.8
+        if stopped:
+            pieces.append("<|im_end|>")
+        p = [None if rng.random() < 0.05 else rng.choice([0.0, 1.0, rng.random(), rng.random() ** 9]) for _ in pieces]
+        if rng.random() < 0.1:
+            p = [None] * len(pieces)
+        prompt = rng.choice(["<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", "{}<think>", "{} <think>x</think>", "</think>{}<think>\n", "no question here"]).format(q["question"])
+        g = {"pieces": pieces, "p_call": p, "text": text, "stopped": stopped, "prompt_tokens": rng.randrange(4000),
+             "seconds": rng.choice([0.0, 1.005, 2.675, 0.125, rng.random() * 30, float(rng.randrange(9))])}
+        yield "row", [q, prompt, g]
+        yield "decision_p", [pieces, p, rng.random() < 0.3]
+
+
+KINDS = {"parse": gen_parse, "text": gen_text, "args": gen_args, "rows": gen_rows, "suite": gen_suite, "markdown": gen_markdown, "row": gen_row}
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])

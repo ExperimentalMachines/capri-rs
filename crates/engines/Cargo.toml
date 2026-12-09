@@ -1,0 +1,16 @@
+[package]
+name = "capri-engines"
+description = "The engines capri runs prompts through: a .gguf in this process, and the Python half for the unquantised reference."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["gguf"]
+# llama.cpp is compiled from source by the llama-cpp-2 crate; turn this off to build without it.
+gguf = []
+
+[dependencies]
+capri-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true

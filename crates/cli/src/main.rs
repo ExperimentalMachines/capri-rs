@@ -157,6 +157,16 @@ fn eval(name: &str, args: &[Value]) -> Result<Value, String> {
             let r: capri_core::model::Report = serde_json::from_value(args.first().cloned().unwrap_or_default()).map_err(parsed)?;
             json!(report::markdown(&r))
         }
+        "decision_p" => {
+            let pieces: Vec<String> = serde_json::from_value(args.first().cloned().unwrap_or_default()).map_err(parsed)?;
+            let p: Vec<Option<f64>> = serde_json::from_value(args.get(1).cloned().unwrap_or_default()).map_err(parsed)?;
+            json!(capri_core::run::decision_p(&pieces, &p, args.get(2).and_then(Value::as_bool).unwrap_or(false)))
+        }
+        "row" => {
+            let q: Case = serde_json::from_value(args.first().cloned().unwrap_or_default()).map_err(parsed)?;
+            let g: capri_core::run::Generation = serde_json::from_value(args.get(2).cloned().unwrap_or_default()).map_err(parsed)?;
+            json!(capri_core::run::row(&q, &text(1)?, &g))
+        }
         _ => return Err(format!("unknown fn {name}")),
     })
 }

@@ -5,4 +5,5 @@ pub mod grade;
 pub mod model;
 pub mod parse;
 pub mod report;
+pub mod run;
 pub mod suites;

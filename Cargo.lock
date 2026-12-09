@@ -166,6 +166,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "capri-engines"
+version = "0.3.0"
+dependencies = [
+ "capri-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
