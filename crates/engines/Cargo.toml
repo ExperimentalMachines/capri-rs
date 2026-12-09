@@ -14,11 +14,14 @@ gguf = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
 capri-core = { path = "../core" }
 serde.workspace = true
 serde_json.workspace = true
-# Pinned: each release carries its own llama.cpp, and greedy decoding is not bit-stable across them.
-llama-cpp-2 = { version = "=0.1.161", optional = true }
+# Pinned to a commit: each one carries its own llama.cpp, and greedy decoding is not bit-stable
+# across them. 0.1.161, the newest release on crates.io, has a llama.cpp that does not know the
+# `lfm3` architecture; this commit (0.1.162, not released yet) has one that does. Move to the
+# release when there is one.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "8057364c9055b371cd81a5a37d4b3c1cf5e7df7b", optional = true }
 # Only for the name of the flash-attention setting, which llama-cpp-2 takes as the C enum.
-llama-cpp-sys-2 = { version = "=0.1.161", optional = true }
+llama-cpp-sys-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "8057364c9055b371cd81a5a37d4b3c1cf5e7df7b", optional = true }
 
 # Metal is how llama.cpp reaches the GPU on a Mac, and it exists nowhere else.
 [target.'cfg(target_os = "macos")'.dependencies]
-llama-cpp-2 = { version = "=0.1.161", optional = true, features = ["metal"] }
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "8057364c9055b371cd81a5a37d4b3c1cf5e7df7b", optional = true, features = ["metal"] }

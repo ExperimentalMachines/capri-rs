@@ -293,7 +293,7 @@ fn run_run(a: RunArgs) -> Result<(), String> {
     let keys: HashMap<String, String> = prompts.iter().map(|(id, prompt)| (id.clone(), run::key(prompt, a.max_tokens, call_token.as_deref(), &a.dtype))).collect();
 
     let asked = Asked { questions: &questions, prompts: &prompts, keys: &keys };
-    let cache = |name: &str| Cache::open(&a.out.join(format!("{name}.jsonl")), &asked);
+    let cache = |name: &str| Cache::open(&a.out.join(format!("{name}.jsonl")), asked);
     let mut results: IndexMap<String, Rows> = IndexMap::new();
     if let (false, Some(python)) = (a.no_reference_run, python.as_mut()) {
         let mut cache = cache("reference")?;

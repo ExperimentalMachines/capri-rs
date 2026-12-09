@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// What a run asks every engine: the cases, and for each case id its prompt and the key of that
 /// prompt and the settings.
+#[derive(Clone, Copy)]
 pub struct Asked<'a> {
     pub questions: &'a [Case],
     pub prompts: &'a HashMap<String, String>,
@@ -19,7 +20,7 @@ pub struct Asked<'a> {
 
 pub struct Cache<'a> {
     path: PathBuf,
-    asked: &'a Asked<'a>,
+    asked: Asked<'a>,
     have: Rows,
 }
 
@@ -29,7 +30,7 @@ impl<'a> Cache<'a> {
     /// Divergences from Python, which stops with a traceback on both: a line that is not a row (a
     /// run killed while it wrote one) is passed over, and its case is run again; and lines end at
     /// `\n` only, where `str.splitlines` also cuts inside a reply that holds U+2028 or U+0085.
-    pub fn open(path: &Path, asked: &'a Asked<'a>) -> Result<Self, String> {
+    pub fn open(path: &Path, asked: Asked<'a>) -> Result<Self, String> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -52,7 +53,7 @@ impl<'a> Cache<'a> {
     /// Runs the cases that have no row through the engine. Each row is appended and flushed as
     /// it lands, so a run that stops keeps what it has.
     pub fn fill(&mut self, engine: &mut dyn Engine) -> Result<(), String> {
-        let Asked { questions, prompts, keys } = *self.asked;
+        let Asked { questions, prompts, keys } = self.asked;
         let missing: Vec<&Case> = questions.iter().filter(|q| !self.have.contains_key(&q.id)).collect();
         let name = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         eprintln!("{name}: running {} rows ({} cached)", missing.len(), questions.len() - missing.len());

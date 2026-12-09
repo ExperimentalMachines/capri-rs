@@ -22,13 +22,15 @@ use std::time::Instant;
 /// llama-cpp-python's default `n_batch` and `n_ubatch`.
 const N_BATCH: u32 = 512;
 
-/// llama.cpp is started once per process and says nothing, as with `verbose=False`.
+/// llama.cpp is started once per process and says nothing, as with `verbose=False`. With
+/// `CAPRI_LLAMA_LOG` set it writes its log to stderr, which is where it says why a file did not load.
 fn backend() -> Result<&'static LlamaBackend, String> {
     static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
     let started = BACKEND.get_or_init(|| {
-        let mut backend = LlamaBackend::init().map_err(|e| format!("llama.cpp: {e}"))?;
-        backend.void_logs();
-        Ok(backend)
+        if std::env::var_os("CAPRI_LLAMA_LOG").is_none() {
+            llama_cpp_2::send_logs_to_tracing(llama_cpp_2::LogOptions::default().with_logs_enabled(false));
+        }
+        LlamaBackend::init().map_err(|e| format!("llama.cpp: {e}"))
     });
     started.as_ref().map_err(String::clone)
 }
@@ -134,8 +136,10 @@ impl Engine for Session<'_> {
             return Err("the prompt has no tokens".into());
         }
         let started = Instant::now();
-        // `Llama.reset` and the start of `Llama.eval`: forget every position of the last prompt.
-        self.ctx.clear_kv_cache_seq(None, Some(0), None).map_err(|e| format!("llama.cpp: {e}"))?;
+        // `Llama.reset` and the start of `Llama.eval`: forget the last prompt. Python removes
+        // positions 0 on of every sequence (`seq_rm(-1, 0, -1)`), which this llama.cpp refuses
+        // for a model with recurrent state such as LFM3; clearing the memory is the same request.
+        self.ctx.clear_kv_cache();
         self.eval(&ids, 0)?;
         let (mut out, mut p_call) = (Vec::new(), Vec::new());
         // `_greedy`.
