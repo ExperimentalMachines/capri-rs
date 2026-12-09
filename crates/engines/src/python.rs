@@ -4,20 +4,30 @@
 use crate::Engine;
 use capri_core::model::Case;
 use capri_core::run::{Generation, Settings};
-use serde_json::Value;
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 /// The script the child runs.
 pub const SCRIPT: &str = include_str!("../../../python/capri_ref.py");
 
 /// What the reference's tokenizer says about itself.
+#[derive(Debug, Deserialize)]
 pub struct Info {
     /// The chat template's source, in which the call opener is looked for.
     pub chat_template: String,
     pub eos_token: Option<String>,
 }
 
-pub struct Python {}
+/// The running child. Dropping it stops the child.
+pub struct Python {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
 
 /// How to start the Python half.
 pub struct Start<'a> {
@@ -33,36 +43,79 @@ pub struct Start<'a> {
 }
 
 impl Python {
+    /// Writes the script into `work_dir` and starts it. What the child prints for people (its
+    /// stderr) goes to this process's stderr.
     pub fn start(start: &Start) -> Result<Self, String> {
-        let _ = start;
-        todo!()
+        let script = start.work_dir.join("capri_ref.py");
+        std::fs::write(&script, SCRIPT).map_err(|e| format!("{}: {e}", script.display()))?;
+        let mut command = Command::new(start.interpreter);
+        command.arg(&script).args(["--reference", start.reference]);
+        if let Some(template) = start.template {
+            command.arg("--template").arg(template);
+        }
+        command.args(["--template-kwargs", &start.template_kwargs.to_string(), "--device", start.device, "--dtype", start.dtype]);
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("{}: {e} (the interpreter for the Python half: --python)", start.interpreter))?;
+        match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => Ok(Python { child, stdin, stdout: BufReader::new(stdout) }),
+            _ => Err("the Python half has no pipes".into()),
+        }
+    }
+
+    /// One request, one answer: the value under `ok`, or the child's own message as the error.
+    fn ask<T: DeserializeOwned>(&mut self, request: Value) -> Result<T, String> {
+        let op = request["op"].as_str().unwrap_or_default().to_string();
+        let sent = writeln!(self.stdin, "{request}").and_then(|()| self.stdin.flush());
+        let mut line = String::new();
+        let read = self.stdout.read_line(&mut line);
+        if sent.is_err() || !matches!(read, Ok(n) if n > 0) {
+            // A child that has gone said why on stderr; its exit status is what is left to add.
+            let status = self.child.wait().map_or_else(|e| e.to_string(), |s| s.to_string());
+            return Err(format!("the Python half stopped during {op} ({status})"));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Answer<T> {
+            Ok(T),
+            Error(String),
+        }
+        match serde_json::from_str(&line) {
+            Ok(Answer::Ok(value)) => Ok(value),
+            Ok(Answer::Error(message)) => Err(format!("the Python half could not {op}: {message}")),
+            Err(e) => Err(format!("the Python half answered {op} with something else ({e}): {}", line.trim_end().chars().take(200).collect::<String>())),
+        }
     }
 
     pub fn info(&mut self) -> Result<Info, String> {
-        todo!()
+        self.ask(json!({"op": "info"}))
     }
 
     /// The case's conversation and tools as the prompt every engine is given.
     pub fn render(&mut self, q: &Case) -> Result<String, String> {
-        let _ = q;
-        todo!()
+        self.ask(json!({"op": "render", "messages": q.messages, "tools": q.tools}))
     }
 
     /// The unquantised reference as an engine. The model is loaded on the first prompt.
     pub fn reference(&mut self, settings: &Settings) -> Reference<'_> {
-        let _ = settings;
-        todo!()
+        Reference { python: self, settings: settings.clone() }
+    }
+}
+
+impl Drop for Python {
+    fn drop(&mut self) {
+        // The child holds nothing that needs a clean exit, and a kill also ends one that hangs.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 pub struct Reference<'a> {
-    #[allow(dead_code)]
     python: &'a mut Python,
+    settings: Settings,
 }
 
 impl Engine for Reference<'_> {
     fn generate(&mut self, prompt: &str) -> Result<Generation, String> {
-        let _ = prompt;
-        todo!()
+        let Settings { max_new, call_token, stop_strings } = &self.settings;
+        self.python.ask(json!({"op": "generate", "prompt": prompt, "max_new": max_new, "call_token": call_token, "stop_strings": stop_strings}))
     }
 }

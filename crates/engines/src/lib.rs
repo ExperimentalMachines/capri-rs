@@ -2,6 +2,7 @@
 //! decodes greedily, and answers with a `Generation`; `capri_core::run::row` turns that into a row.
 use capri_core::run::Generation;
 
+pub mod cache;
 #[cfg(feature = "gguf")]
 pub mod gguf;
 pub mod python;
