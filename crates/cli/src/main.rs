@@ -286,7 +286,7 @@ fn run_run(a: RunArgs) -> Result<(), String> {
     let prompts = match (&a.prompts, python.as_mut()) {
         (Some(file), _) => read_prompts(file, &questions)?,
         (None, Some(python)) => questions.iter().map(|q| Ok((q.id.clone(), python.render(q)?))).collect::<Result<_, String>>()?,
-        (None, None) => unreachable!("without --prompts the Python half is started"),
+        (None, None) => return Err("--prompts is needed when the Python half is not started".into()),
     };
     let eos_token = info.and_then(|i| i.eos_token);
     let settings = Settings { max_new: a.max_tokens, call_token: call_token.clone(), stop_strings: run::STOP_STRINGS.iter().map(|s| s.to_string()).chain(eos_token).collect() };
