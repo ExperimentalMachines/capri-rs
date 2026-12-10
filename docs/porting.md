@@ -13,8 +13,11 @@ Run them with the Python capri's interpreter (`$CAPRI_PY/.venv/bin/python`), fro
 |---|---|
 | `tools/gen.py KIND --seed S --n N > in.jsonl` | Inputs as `{"fn", "args"}` lines. KIND: `parse`, `text`, `args`, `rows`, `suite`, `markdown`, `all`. |
 | `tools/diff.py eval in.jsonl` | Sends the lines through `tools/py_eval.py` and `capri eval` and prints where the answers differ. |
-| `tools/diff.py golden` | Runs `capri report` on every `tests/golden/<run>` and compares with the saved Python report. |
-| `tools/make_golden.py` | Rebuilds `tests/golden` from the Python capri's `runs/`. Only when the Python grader changes. |
+| `tools/diff.py golden` | Runs `capri report` on every `tests/golden/<run>` and compares with the report saved there, which is this build's own since the tag `python-parity`. `cargo test` does the same. |
+| `tools/make_golden.py` | Rewrites the reports in `tests/golden` with this build; read `git diff tests/golden` before committing. With `--rows`, first copies the rows again from the Python capri's `runs/`. |
+| `tools/check_report.py counts` | Every count in the saved reports against the same number in the Python capri's report (the file at `python-parity`), and every statistic recomputed with `tools/py_stats.py`. |
+| `tools/check_report.py control RUN NAME` | `capri report --control NAME` on a saved run, its control numbers reproduced from the rows files. |
+| `tools/stats_cases.py` | Rewrites the expected values of `crates/core/tests/stats.rs` from `tools/py_stats.py`. |
 
 `tools/diff.py` uses `target/debug/capri` (`$CAPRI_BIN` overrides) and needs `cargo build` first.
 A line Python raises on (`python raised`) has no answer to match and is not a difference. Rust
@@ -28,7 +31,7 @@ must still not crash on it: `capri eval` reports a panic as an error.
 - `crates/core/src/model.rs` is the shared shape. Change it only when the port cannot be right
   without the change, and say so in your summary.
 - Stay in the files your task names. Add dependencies to `crates/core/Cargo.toml` as you need them.
-- Never edit the Python capri. Never edit `tests/golden`.
+- Never edit the Python capri. Never edit `tests/golden` by hand: `tools/make_golden.py` writes it.
 - Port the Python tests for your module (`$CAPRI_PY/tests/`) as Rust tests in `crates/core/tests/`.
 - Extend `tools/gen.py` when its inputs do not reach a branch you ported.
 

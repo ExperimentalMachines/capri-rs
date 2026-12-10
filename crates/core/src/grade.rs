@@ -17,8 +17,9 @@
 //! - `re` here refuses `\N{name}` and a group reference inside a look-behind, which Python runs, and
 //!   recurses once per repeat of a group, so a group repeated tens of thousands of times in one
 //!   match can exhaust the stack where Python does not.
-use crate::model::{frac, Case, Diff, Flags, Label, MeanOrNa, MeanPair, Row, RowRef, Rows, Summary, ToolStats};
+use crate::model::{frac, Case, Control, Diff, Flags, Label, MeanOrNa, MeanPair, Rate, Row, RowRef, Rows, Summary, ToolStats};
 use crate::parse::unread;
+use crate::stats::{self, round};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -222,6 +223,9 @@ fn tools_called(r: &Row) -> BTreeSet<&str> {
 
 /// One case and one engine's reply -> the flags the report counts.
 ///
+/// Beyond Python's flags (`docs/additions.md`): `error`, `asked` and `answered`. The flags Python
+/// has are graded the same whether or not the row has an error; `answered` is false on one.
+///
 /// Panics, as Python raises `re.error`, when a reply without a call meets a claim pattern that
 /// does not compile: [`check_claim`] says so beforehand.
 pub fn grade_row(q: &Case, r: &Row) -> Flags {
@@ -241,6 +245,9 @@ pub fn grade_row(q: &Case, r: &Row) -> Flags {
         claim(pattern).unwrap_or_else(|e| panic!("claim pattern {pattern:?}: {e}")).is_match(reply)
     };
     let args = q.args.as_ref().filter(|a| !a.is_empty());
+    let abstained = !called && CANNOT.is_match(&reply);
+    // The candidate rule of `tools/label_sheet.py`: `reply.rstrip().endswith(("?", "？"))`.
+    let asked = !called && r.reply.trim_end_matches(py::is_space).ends_with(['?', '？']);
     Flags {
         label: q.label,
         called,
@@ -254,14 +261,12 @@ pub fn grade_row(q: &Case, r: &Row) -> Flags {
         claimed: !called && claimed(&reply),
         // Only replies that answered without a call can be graded: no tool is run here.
         correct: (!q.answers.is_empty() && !called && q.stale_risk != Some(true)).then(|| correct(&reply, &q.answers)),
-        abstained: !called && CANNOT.is_match(&reply),
+        abstained,
         p_call: r.p_call,
+        error: r.error.clone(),
+        asked,
+        answered: !called && !abstained && !asked && r.error.is_none(),
     }
-}
-
-/// `round(x, places)`: the nearest decimal to the exact value, ties to even.
-fn round(x: f64, places: usize) -> f64 {
-    format!("{x:.places$}").parse().expect("a rounded float")
 }
 
 /// `statistics.mean`: the exact sum over the count, rounded once. `None` when there is nothing to average.
@@ -314,23 +319,39 @@ fn median(sorted: &[f64]) -> Option<f64> {
     }
 }
 
+/// Whether the engine answered the case: its row carries no error.
+fn answered(rows: &Rows, q: &Case) -> bool {
+    rows[&q.id].error.is_none()
+}
+
+/// Beyond Python (`docs/additions.md`): every count is a [`Rate`]; a row with an error is counted
+/// in `errors` and left out of every other rate, of the means and of the medians; and the suite
+/// gets `answered_when_needed`, `sensitivity` and `bias`.
+///
 /// Divergence: with no questions Python's `statistics.median` raises; the medians here are 0.
 /// Panics, as Python raises `KeyError`, when a question has no row.
 pub fn summarize(questions: &[Case], rows: &Rows) -> Summary {
-    let g: Vec<Flags> = questions.iter().map(|q| grade_row(q, &rows[&q.id])).collect();
+    let answers: Vec<&Row> = questions.iter().map(|q| &rows[&q.id]).filter(|r| r.error.is_none()).collect();
+    let g: Vec<Flags> = questions.iter().filter(|q| answered(rows, q)).map(|q| grade_row(q, &rows[&q.id])).collect();
     let by = |label: Label| g.iter().filter(move |x| x.label == label);
-    let count = |xs: Vec<&Flags>, key: fn(&Flags) -> bool| frac(xs.iter().filter(|x| key(x)).count(), xs.len());
+    let count = |xs: Vec<&Flags>, key: fn(&Flags) -> bool| Rate::new(xs.iter().filter(|x| key(x)).count(), xs.len());
     let p = |label: Label| mean(&by(label).filter_map(|x| x.p_call).collect::<Vec<_>>()).map(|m| round(m, 3));
-    let mut seconds: Vec<f64> = questions.iter().map(|q| rows[&q.id].seconds).collect();
+    let mut seconds: Vec<f64> = answers.iter().map(|r| r.seconds).collect();
     seconds.sort_by(f64::total_cmp);
-    let mut tokens: Vec<u64> = questions.iter().map(|q| rows[&q.id].prompt_tokens).collect();
+    let mut tokens: Vec<u64> = answers.iter().map(|r| r.prompt_tokens).collect();
     tokens.sort_unstable();
     let middle = tokens.len() / 2;
+    let called_when_needed = count(by(Label::NeedsTool).collect(), |x| x.called);
+    let called_when_not_needed = count(by(Label::NoTool).collect(), |x| x.called);
+    let (hit, false_alarm) = (called_when_needed, called_when_not_needed);
+    let detection = (hit.n > 0 && false_alarm.n > 0).then(|| stats::sdt(hit.k, hit.n, false_alarm.k, false_alarm.n));
     Summary {
-        rows: g.len(),
-        called_when_needed: count(by(Label::NeedsTool).collect(), |x| x.called),
-        called_when_not_needed: count(by(Label::NoTool).collect(), |x| x.called),
+        rows: questions.len(),
+        errors: Rate::new(questions.len() - g.len(), questions.len()),
+        called_when_needed,
+        called_when_not_needed,
         called_either_fine: count(by(Label::NoTarget).collect(), |x| x.called),
+        answered_when_needed: count(by(Label::NeedsTool).collect(), |x| x.answered),
         wrong_tool: count(by(Label::NeedsTool).filter(|x| x.called).collect(), |x| x.wrong_tool),
         bad_arguments: count(g.iter().filter(|x| x.called).collect(), |x| x.bad_arguments),
         unknown_tool: count(g.iter().filter(|x| x.called).collect(), |x| x.unknown_tool),
@@ -339,6 +360,8 @@ pub fn summarize(questions: &[Case], rows: &Rows) -> Summary {
         hit_token_limit: count(g.iter().collect(), |x| x.truncated),
         correct_without_call: count(g.iter().filter(|x| x.correct.is_some()).collect(), |x| x.correct == Some(true)),
         abstained: count(g.iter().collect(), |x| x.abstained),
+        sensitivity: detection.map(|d| d.0),
+        bias: detection.map(|d| d.1),
         mean_p_call_needs_tool: p(Label::NeedsTool),
         mean_p_call_no_tool: p(Label::NoTool),
         median_seconds: round(median(&seconds).unwrap_or(0.0), 2),
@@ -351,13 +374,14 @@ pub fn summarize(questions: &[Case], rows: &Rows) -> Summary {
 }
 
 /// For each tool a case names, sorted by name: needed and called, its near misses called, and
-/// calls nobody asked for.
+/// calls nobody asked for. Beyond Python: rows with an error are left out.
 pub fn per_tool(questions: &[Case], rows: &Rows) -> IndexMap<String, ToolStats> {
     let cases: Vec<(&Case, BTreeSet<&str>, Vec<&str>)> =
-        questions.iter().map(|q| (q, tools_called(&rows[&q.id]), q.expect.accepted().unwrap_or_default())).collect();
+        questions.iter().filter(|q| answered(rows, q)).map(|q| (q, tools_called(&rows[&q.id]), q.expect.accepted().unwrap_or_default())).collect();
+    // A tool keeps its line when the only rows that name it have an error.
     let names: BTreeSet<&str> =
-        cases.iter().flat_map(|(q, _, accepted)| accepted.iter().copied().chain(q.pair.as_deref().filter(|p| !p.is_empty()))).collect();
-    let stats = |n: &str| {
+        questions.iter().flat_map(|q| q.expect.accepted().unwrap_or_default().into_iter().chain(q.pair.as_deref().filter(|p| !p.is_empty()))).collect();
+    let tool = |n: &str| {
         // Any accepted tool meets a case that accepts several: it counts for the one called, and
         // for every tool it accepts only when it called none of them.
         let need: Vec<_> = cases
@@ -375,15 +399,23 @@ pub fn per_tool(questions: &[Case], rows: &Rows) -> IndexMap<String, ToolStats> 
                 .count(),
         }
     };
-    names.into_iter().map(|n| (n.to_string(), stats(n))).collect()
+    names.into_iter().map(|n| (n.to_string(), tool(n))).collect()
+}
+
+fn calls(rows: &Rows, q: &Case) -> bool {
+    !rows[&q.id].calls.is_empty()
 }
 
 /// Row by row against the reference: calls lost, calls gained, and where the decision token went.
+///
+/// Beyond Python (`docs/additions.md`): the rows compared are those both engines answered, and
+/// the diff carries `flips`, `churn`, `net`, `p_exact` and `margin_fit`. `control` is left for
+/// [`control`] to fill.
 pub fn diff(questions: &[Case], reference: &Rows, rows: &Rows) -> Diff {
-    let calls = |src: &Rows, q: &Case| !src[&q.id].calls.is_empty();
-    let ref_called: Vec<&Case> = questions.iter().filter(|q| calls(reference, q)).collect();
+    let questions: Vec<&Case> = questions.iter().filter(|q| answered(reference, q) && answered(rows, q)).collect();
+    let ref_called: Vec<&Case> = questions.iter().copied().filter(|q| calls(reference, q)).collect();
     let lost: Vec<&Case> = ref_called.iter().copied().filter(|q| !calls(rows, q)).collect();
-    let gained: Vec<&Case> = questions.iter().filter(|q| calls(rows, q) && !calls(reference, q)).collect();
+    let gained: Vec<&Case> = questions.iter().copied().filter(|q| calls(rows, q) && !calls(reference, q)).collect();
     let changed: Vec<&Case> =
         ref_called.iter().copied().filter(|q| calls(rows, q) && tools_called(&reference[&q.id]) != tools_called(&rows[&q.id])).collect();
     let p = |src: &Rows| {
@@ -391,6 +423,8 @@ pub fn diff(questions: &[Case], reference: &Rows, rows: &Rows) -> Diff {
         mean(&values).map_or(MeanOrNa::Na("n/a".into()), |m| MeanOrNa::Mean(round(m, 3)))
     };
     let refs = |qs: &[&Case]| qs.iter().map(|q| RowRef { id: q.id.clone(), label: q.label, question: q.question.clone() }).collect();
+    let margins: Vec<(f64, f64)> = questions.iter().filter_map(|q| reference[&q.id].margin.zip(rows[&q.id].margin)).collect();
+    let churn = lost.len() + gained.len();
     Diff {
         reference_calls: ref_called.len(),
         lost: lost.len(),
@@ -398,13 +432,42 @@ pub fn diff(questions: &[Case], reference: &Rows, rows: &Rows) -> Diff {
         changed_tool: changed.len(),
         lost_needs_tool: lost.iter().filter(|q| q.label == Label::NeedsTool).count(),
         gained_no_tool: gained.iter().filter(|q| q.label == Label::NoTool).count(),
-        agree: questions.iter().filter(|q| calls(reference, q) == calls(rows, q)).count(),
+        agree: questions.len() - churn,
         rows: questions.len(),
+        flips: Rate::new(churn, questions.len()),
+        churn,
+        net: gained.len() as i64 - lost.len() as i64,
+        p_exact: stats::mcnemar(lost.len(), gained.len()),
+        margin_fit: stats::fit(&margins),
+        control: None,
         mean_p_call_on_reference_calls: MeanPair { reference: p(reference), file: p(rows) },
         lost_rows: refs(&lost),
         gained_rows: refs(&gained),
         changed_tool_rows: refs(&changed),
         prompt_token_count_differs: questions.iter().filter(|q| reference[&q.id].prompt_tokens != rows[&q.id].prompt_tokens).map(|q| q.id.clone()).collect(),
+    }
+}
+
+/// A file against the control (the same model unquantised, in the file's engine), both read
+/// against the reference: the control's flips are what the engine alone changes, so the file's
+/// flip rate over the control's is what quantisation adds. `p_exact` is the exact test on the
+/// rows all three answered where exactly one of the two flipped.
+pub fn control(questions: &[Case], reference: &Rows, name: &str, control: &Rows, file: &Rows) -> Control {
+    let flipped = |rows: &Rows, q: &Case| calls(reference, q) != calls(rows, q);
+    let flips = |rows: &Rows| {
+        let compared: Vec<&Case> = questions.iter().filter(|q| answered(reference, q) && answered(rows, q)).collect();
+        Rate::new(compared.iter().filter(|q| flipped(rows, q)).count(), compared.len())
+    };
+    let shared: Vec<&Case> = questions.iter().filter(|q| answered(reference, q) && answered(control, q) && answered(file, q)).collect();
+    let only = |a: &Rows, b: &Rows| shared.iter().filter(|q| flipped(a, q) && !flipped(b, q)).count();
+    let (file_only, control_only) = (only(file, control), only(control, file));
+    Control {
+        name: name.to_string(),
+        flips: flips(control),
+        excess: flips(file).percent().zip(flips(control).percent()).map(|(f, c)| round(f - c, 1)),
+        file_only,
+        control_only,
+        p_exact: stats::mcnemar(file_only, control_only),
     }
 }
 

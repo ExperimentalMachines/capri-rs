@@ -8,9 +8,30 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-/// Assemble the report as `capri/cli.py` does: suites and engines in the order given.
-pub fn build(by_suite: &IndexMap<String, Vec<Case>>, results: &IndexMap<String, Rows>) -> Report {
+/// Why `control` cannot be the control of these engines, in the words the command line prints.
+pub fn check_control<'a>(control: &str, engines: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let engines: Vec<&str> = engines.into_iter().collect();
+    if control == "reference" {
+        return Err("--control reference: the control is a file in the files' engine (an F16 .gguf), read against the reference like the others".into());
+    }
+    if !engines.contains(&"reference") {
+        return Err(format!("--control {control}: there is no reference to read the control and the files against"));
+    }
+    if !engines.contains(&control) {
+        let files: Vec<&str> = engines.into_iter().filter(|e| *e != "reference").collect();
+        return Err(format!("--control {control}: no engine of that name; the engines are {}", files.join(", ")));
+    }
+    Ok(())
+}
+
+/// Assemble the report: suites and engines in the order given. With `control` (the name of one
+/// engine, see [`check_control`]), every other file's diff says how it stands against it.
+pub fn build(by_suite: &IndexMap<String, Vec<Case>>, results: &IndexMap<String, Rows>, control: Option<&str>) -> Report {
     let questions: Vec<Case> = by_suite.values().flatten().cloned().collect();
+    let diff = |cases: &[Case], reference: &Rows, name: &str, rows: &Rows| {
+        let against = control.filter(|c| *c != name).and_then(|c| Some((c, results.get(c)?)));
+        Diff { control: against.map(|(c, control)| grade::control(cases, reference, c, control, rows)), ..grade::diff(cases, reference, rows) }
+    };
     Report {
         suites: by_suite
             .iter()
@@ -27,9 +48,7 @@ pub fn build(by_suite: &IndexMap<String, Vec<Case>>, results: &IndexMap<String, 
         diff: match results.get("reference") {
             Some(reference) => by_suite
                 .iter()
-                .map(|(s, cases)| {
-                    (s.clone(), results.iter().filter(|(n, _)| n.as_str() != "reference").map(|(n, r)| (n.clone(), grade::diff(cases, reference, r))).collect())
-                })
+                .map(|(s, cases)| (s.clone(), results.iter().filter(|(n, _)| n.as_str() != "reference").map(|(n, r)| (n.clone(), diff(cases, reference, n, r))).collect()))
                 .collect(),
             None => IndexMap::new(),
         },
@@ -53,22 +72,31 @@ pub fn build(by_suite: &IndexMap<String, Vec<Case>>, results: &IndexMap<String, 
     }
 }
 
-/// A title, and the cell under it as Python's `str()` prints it.
+/// A title, and the cell under it.
 type Column<T> = (&'static str, fn(&T) -> String);
 
+/// A number that may be missing, as the table prints it: Python's `repr` of the float, or `n/a`.
+fn number(x: Option<f64>) -> String {
+    x.map_or("n/a".into(), py_float)
+}
+
 /// The rows of the summary table.
-const SUMMARY_COLUMNS: [Column<Summary>; 12] = [
-    ("Called when needed", |s| s.called_when_needed.clone()),
-    ("Called when not needed", |s| s.called_when_not_needed.clone()),
-    ("Called, either fine", |s| s.called_either_fine.clone()),
-    ("Wrong tool", |s| s.wrong_tool.clone()),
-    ("Bad arguments", |s| s.bad_arguments.clone()),
-    ("Claimed use, no call", |s| s.claimed_use_without_calling.clone()),
-    ("Malformed call", |s| s.malformed_calls.clone()),
-    ("Hit token limit", |s| s.hit_token_limit.clone()),
-    ("Correct without a call", |s| s.correct_without_call.clone()),
-    ("Mean p(call), needed", |s| s.mean_p_call_needs_tool.map_or("None".into(), py_float)),
-    ("Mean p(call), not needed", |s| s.mean_p_call_no_tool.map_or("None".into(), py_float)),
+const SUMMARY_COLUMNS: [Column<Summary>; 16] = [
+    ("No answer", |s| s.errors.to_string()),
+    ("Called when needed", |s| s.called_when_needed.to_string()),
+    ("Called when not needed", |s| s.called_when_not_needed.to_string()),
+    ("Called, either fine", |s| s.called_either_fine.to_string()),
+    ("Sensitivity", |s| number(s.sensitivity)),
+    ("Bias", |s| number(s.bias)),
+    ("Answered when needed", |s| s.answered_when_needed.to_string()),
+    ("Wrong tool", |s| s.wrong_tool.to_string()),
+    ("Bad arguments", |s| s.bad_arguments.to_string()),
+    ("Claimed use, no call", |s| s.claimed_use_without_calling.to_string()),
+    ("Malformed call", |s| s.malformed_calls.to_string()),
+    ("Hit token limit", |s| s.hit_token_limit.to_string()),
+    ("Correct without a call", |s| s.correct_without_call.to_string()),
+    ("Mean p(call), needed", |s| number(s.mean_p_call_needs_tool)),
+    ("Mean p(call), not needed", |s| number(s.mean_p_call_no_tool)),
     ("Median s", |s| py_float(s.median_seconds)),
 ];
 
@@ -97,11 +125,108 @@ fn mean(m: &MeanOrNa) -> String {
     }
 }
 
-/// The report as Markdown, byte for byte what `capri.grade.markdown` writes.
-///
-/// One divergence: `Summary` and `MeanOrNa` hold floats, so a whole number prints as `3.0`.
-/// Python prints `3` when the number was an int, which happens to `median_seconds` when every
-/// row's `seconds` is an int.
+/// `+3`, `-1`, or `0`.
+fn signed(x: i64) -> String {
+    if x == 0 { "0".into() } else { format!("{x:+}") }
+}
+
+/// What one file's diff says, as a list item and the items under it.
+fn diff_lines(name: &str, d: &Diff, suite_rows: usize, is_control: bool) -> Vec<String> {
+    let mut out = vec![format!(
+        "- **{name} lost {} of {} calls against its source** ({} on rows that need a tool) and gained {} ({} on rows that do not): \
+         churn {}, net {}, exact p = {}. Switched tool on {}. \
+         Mean p(call) on the reference's calling rows: {} reference, {} file.",
+        d.lost,
+        d.reference_calls,
+        d.lost_needs_tool,
+        d.gained,
+        d.gained_no_tool,
+        d.flips,
+        signed(d.net),
+        py_float(d.p_exact),
+        d.changed_tool,
+        mean(&d.mean_p_call_on_reference_calls.reference),
+        mean(&d.mean_p_call_on_reference_calls.file),
+    )];
+    if is_control {
+        out.push("  - This is the control: the same model unquantised, in the files' engine. Its churn is what the engine changes by itself.".into());
+    }
+    if let Some(c) = &d.control {
+        out.push(format!(
+            "  - Quantisation effect: {} points of churn over the control `{}`, whose own churn is {}. \
+             Only this file flipped on {} rows, only the control on {} (exact p = {}).",
+            c.excess.map_or("n/a".into(), |x| format!("{x:+.1}")),
+            c.name,
+            c.flips,
+            c.file_only,
+            c.control_only,
+            py_float(c.p_exact),
+        ));
+    }
+    if let Some(fit) = &d.margin_fit {
+        out.push(format!(
+            "  - Decision margin, this file's against the reference's over {} rows: slope {}, offset {}.",
+            fit.n,
+            py_float(fit.slope),
+            py_float(fit.offset)
+        ));
+    }
+    if d.rows < suite_rows {
+        out.push(format!("  - {} rows left out: the reference or this file gave no answer.", suite_rows - d.rows));
+    }
+    if !d.prompt_token_count_differs.is_empty() {
+        out.push(format!(
+            "  - Prompt tokenised differently from the reference on {} rows; check the tokenizer before reading the diff.",
+            d.prompt_token_count_differs.len()
+        ));
+    }
+    out
+}
+
+/// What the report's terms mean, for the terms this report uses.
+fn notes(report: &Report) -> Vec<String> {
+    let diffs = || report.diff.values().flat_map(IndexMap::values);
+    let mut out = vec![
+        "p(call) is the probability of the call-opening token at the first reply token after any think block. \
+         Bad arguments: a call whose arguments fail the tool's JSON schema (unknown argument names included) or \
+         miss what the case requires. Correct is graded only on replies that answered without a call."
+            .to_string(),
+        "A count is followed by the 95% Wilson interval of its rate, in brackets. No answer: the engine failed on the row \
+         (a prompt longer than its context, for one); such rows are left out of every other number. \
+         Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; \
+         bias (c): which way the engine leans, negative towards calling. \
+         Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question."
+            .to_string(),
+    ];
+    if diffs().next().is_some() {
+        out.push(
+            "Against the reference, over the rows both answered: churn is the rows whose decision flipped, calls lost plus calls gained; \
+             net is gained minus lost. Exact p is the two-sided exact McNemar test on lost against gained: how likely a split at least \
+             this uneven is when a flipped row is as likely to lose its call as to gain one. A large p says the flips show no direction, \
+             not that there are none."
+                .to_string(),
+        );
+    }
+    if diffs().any(|d| d.control.is_some()) {
+        out.push(
+            "The control is the same model unquantised, run in the files' engine: its churn against the reference comes from the engine, \
+             so a file's churn rate over the control's, in percentage points, is what quantisation adds. The exact p beside it is the \
+             same test on the rows that only the file or only the control flipped."
+                .to_string(),
+        );
+    }
+    if diffs().any(|d| d.margin_fit.is_some()) {
+        out.push(
+            "The decision margin is the call token's logit minus the largest other logit at the token that decides. \
+             A slope under 1 says the file's decisions are less decided than the reference's; an offset says it leans, positive towards calling."
+                .to_string(),
+        );
+    }
+    out
+}
+
+/// The report as Markdown. Up to the tag `python-parity` this was `capri.grade.markdown` byte
+/// for byte; from there it is this build's own (`docs/additions.md`).
 pub fn markdown(report: &Report) -> String {
     let suites: Vec<String> = report
         .suites
@@ -114,34 +239,17 @@ pub fn markdown(report: &Report) -> String {
     let mut out = vec![
         "# Tool decision report".to_string(),
         String::new(),
-        format!("Greedy decoding, one turn, no tool is run. Each suite's rows: {}.", suites.join("; ")),
+        format!("Greedy decoding, one turn, no tool is run. Each suite's rows: {}. The terms are explained at the end.", suites.join("; ")),
         String::new(),
     ];
     let no_diff = IndexMap::new();
     for (suite, by_engine) in &report.summary {
         let diffs = report.diff.get(suite).unwrap_or(&no_diff);
+        let suite_rows = report.suites.get(suite).map_or(0, |s| s.rows);
         out.extend([format!("## {suite}"), String::new()]);
         for (name, d) in diffs {
-            out.push(format!(
-                "- **{name} lost {} of {} calls against its source** ({} on rows that need a tool), gained {} ({} on rows that do not), \
-                 and switched tool on {}. Same decision on {} of {} rows. Mean p(call) on the reference's calling rows: {} reference, {} file.",
-                d.lost,
-                d.reference_calls,
-                d.lost_needs_tool,
-                d.gained,
-                d.gained_no_tool,
-                d.changed_tool,
-                d.agree,
-                d.rows,
-                mean(&d.mean_p_call_on_reference_calls.reference),
-                mean(&d.mean_p_call_on_reference_calls.file),
-            ));
-            if !d.prompt_token_count_differs.is_empty() {
-                out.push(format!(
-                    "  - Prompt tokenised differently from the reference on {} rows; check the tokenizer before reading the diff.",
-                    d.prompt_token_count_differs.len()
-                ));
-            }
+            let is_control = diffs.values().any(|other| other.control.as_ref().is_some_and(|c| c.name == *name));
+            out.extend(diff_lines(name, d, suite_rows, is_control));
         }
         // One column per engine, so reference, file on the laptop and file on the phone sit side by side.
         let header = std::iter::once("Metric".to_string()).chain(by_engine.keys().cloned()).collect();
@@ -181,12 +289,7 @@ pub fn markdown(report: &Report) -> String {
         out.extend(table(header, rows));
         out.push(String::new());
     }
-    out.push(
-        "p(call) is the probability of the call-opening token at the first reply token after any think block. \
-         Bad arguments: a call whose arguments fail the tool's JSON schema (unknown argument names included) or \
-         miss what the case requires. Correct is graded only on replies that answered without a call."
-            .to_string(),
-    );
+    out.extend([String::from("## Reading the numbers"), String::new(), notes(report).join("\n\n")]);
     out.join("\n") + "\n"
 }
 

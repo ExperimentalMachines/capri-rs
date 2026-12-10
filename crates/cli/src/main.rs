@@ -93,6 +93,10 @@ struct RunArgs {
     /// --call-token, Python is never started
     #[arg(long, value_name = "FILE.jsonl")]
     prompts: Option<PathBuf>,
+    /// The engine that is the control: the same model unquantised, in the files' engine (an F16
+    /// .gguf). Every other file's flips are then also read as the excess over the control's
+    #[arg(long, value_name = "NAME")]
+    control: Option<String>,
     #[arg(long, default_value = "capri-out")]
     out: PathBuf,
 }
@@ -107,6 +111,10 @@ struct ReportArgs {
     /// Rows the phone runner wrote, graded as engine <file stem>@phone (repeatable)
     #[arg(long, value_name = "FILE.jsonl")]
     phone: Vec<PathBuf>,
+    /// The engine that is the control: the same model unquantised, in the files' engine (an F16
+    /// .gguf). Every other file's flips are then also read as the excess over the control's
+    #[arg(long, value_name = "NAME")]
+    control: Option<String>,
     #[arg(long, default_value = "capri-out")]
     out: PathBuf,
 }
@@ -177,7 +185,10 @@ fn run_report(a: ReportArgs) -> Result<(), String> {
     if results.is_empty() {
         return Err("nothing to grade: give --rows NAME=FILE or --phone FILE".into());
     }
-    write_report(&a.out, &report::build(&by_suite, &results))
+    if let Some(control) = &a.control {
+        report::check_control(control, results.keys().map(String::as_str))?;
+    }
+    write_report(&a.out, &report::build(&by_suite, &results, a.control.as_deref()))
 }
 
 fn write_report(out: &Path, built: &Report) -> Result<(), String> {
@@ -267,6 +278,11 @@ fn run_run(a: RunArgs) -> Result<(), String> {
         let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         phones.push((format!("{stem}@phone"), report::phone_rows(file, &questions)?));
     }
+    if let Some(control) = &a.control {
+        // Before the engines run: the names are known, and a wrong one should not cost the hours.
+        let reference = (!a.no_reference_run).then_some("reference");
+        report::check_control(control, reference.into_iter().chain(names.iter().map(String::as_str)).chain(phones.iter().map(|(name, _)| name.as_str())))?;
+    }
     std::fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
 
     let given_token = a.call_token.clone().filter(|t| !t.is_empty());
@@ -309,7 +325,7 @@ fn run_run(a: RunArgs) -> Result<(), String> {
     }
     results.extend(phones);
 
-    let mut built = report::build(&by_suite, &results);
+    let mut built = report::build(&by_suite, &results, a.control.as_deref());
     built.settings = serde_json::Map::from_iter([
         ("reference".to_string(), json!(a.reference)),
         ("files".to_string(), json!(names)),

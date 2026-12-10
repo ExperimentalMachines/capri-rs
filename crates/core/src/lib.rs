@@ -6,4 +6,5 @@ pub mod model;
 pub mod parse;
 pub mod report;
 pub mod run;
+pub mod stats;
 pub mod suites;

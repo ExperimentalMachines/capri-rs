@@ -1,5 +1,6 @@
 //! The data every module shares. Field names are the JSON keys the Python capri reads and writes,
 //! so its row caches and reports load here unchanged.
+use crate::stats::{self, Fit};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -167,6 +168,17 @@ pub struct Flags {
     pub correct: Option<bool>,
     pub abstained: bool,
     pub p_call: Option<f64>,
+    /// Why the engine gave no answer, as the row says it; null when it answered. A row with an
+    /// error is left out of every rate. The reason rather than a yes or no, so that merging the
+    /// flags into the row in the report keeps it.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// No call, and the reply ends with a question mark. A candidate rule.
+    #[serde(default)]
+    pub asked: bool,
+    /// No call, and the reply neither says it cannot nor asks: it answered from what it knows.
+    #[serde(default)]
+    pub answered: bool,
 }
 
 /// A count out of a total, written `3/40`, or `n/a` when the total is zero.
@@ -178,20 +190,61 @@ pub fn frac(n: usize, d: usize) -> String {
     }
 }
 
+/// `k` rows out of `n`, with the 95% Wilson interval of the rate as fractions (`stats::wilson`);
+/// the interval is null when `n` is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rate {
+    pub k: usize,
+    pub n: usize,
+    pub lo: Option<f64>,
+    pub hi: Option<f64>,
+}
+
+impl Rate {
+    pub fn new(k: usize, n: usize) -> Rate {
+        let (lo, hi) = stats::wilson(k, n).unzip();
+        Rate { k, n, lo, hi }
+    }
+
+    /// The rate in percent, or `None` when `n` is 0.
+    pub fn percent(&self) -> Option<f64> {
+        (self.n > 0).then(|| 100.0 * self.k as f64 / self.n as f64)
+    }
+}
+
+/// `74/75 (93–100%)`, or `n/a` when `n` is 0.
+impl std::fmt::Display for Rate {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match (self.lo, self.hi) {
+            (Some(lo), Some(hi)) => write!(f, "{}/{} ({:.0}–{:.0}%)", self.k, self.n, 100.0 * lo, 100.0 * hi),
+            _ => f.write_str("n/a"),
+        }
+    }
+}
+
+/// One suite and one engine. Rows with an error are counted in `errors` and left out of
+/// everything else but `rows`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub rows: usize,
-    pub called_when_needed: String,
-    pub called_when_not_needed: String,
-    pub called_either_fine: String,
-    pub wrong_tool: String,
-    pub bad_arguments: String,
-    pub unknown_tool: String,
-    pub claimed_use_without_calling: String,
-    pub malformed_calls: String,
-    pub hit_token_limit: String,
-    pub correct_without_call: String,
-    pub abstained: String,
+    /// Rows the engine gave no answer for, of all rows.
+    pub errors: Rate,
+    pub called_when_needed: Rate,
+    pub called_when_not_needed: Rate,
+    pub called_either_fine: Rate,
+    /// Of the rows that need a tool, those that answered without one (`Flags::answered`).
+    pub answered_when_needed: Rate,
+    pub wrong_tool: Rate,
+    pub bad_arguments: Rate,
+    pub unknown_tool: Rate,
+    pub claimed_use_without_calling: Rate,
+    pub malformed_calls: Rate,
+    pub hit_token_limit: Rate,
+    pub correct_without_call: Rate,
+    pub abstained: Rate,
+    /// `stats::sdt` on calling: null unless the suite has rows that need a tool and rows that need none.
+    pub sensitivity: Option<f64>,
+    pub bias: Option<f64>,
     pub mean_p_call_needs_tool: Option<f64>,
     pub mean_p_call_no_tool: Option<f64>,
     pub median_seconds: f64,
@@ -226,7 +279,23 @@ pub struct MeanPair {
     pub file: MeanOrNa,
 }
 
-/// One engine against the reference, row by row.
+/// A file against the control: the same model unquantised, in the file's engine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Control {
+    pub name: String,
+    /// The control's own flips against the reference: what the engine changes without quantisation.
+    pub flips: Rate,
+    /// The file's flip rate minus the control's, in points to one decimal: what quantisation
+    /// adds. Null when either has no rows to compare.
+    pub excess: Option<f64>,
+    /// Of the rows all three answered: those only the file flipped, and those only the control did.
+    pub file_only: usize,
+    pub control_only: usize,
+    /// `stats::mcnemar` on `file_only` against `control_only`.
+    pub p_exact: f64,
+}
+
+/// One engine against the reference, row by row, over the rows both answered.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Diff {
     pub reference_calls: usize,
@@ -236,7 +305,22 @@ pub struct Diff {
     pub lost_needs_tool: usize,
     pub gained_no_tool: usize,
     pub agree: usize,
+    /// The rows compared: those neither the reference nor the file has an error on.
     pub rows: usize,
+    /// Rows whose call-or-no-call decision differs from the reference's.
+    pub flips: Rate,
+    /// lost + gained.
+    pub churn: usize,
+    /// gained − lost.
+    pub net: i64,
+    /// `stats::mcnemar` on lost against gained.
+    pub p_exact: f64,
+    /// `stats::fit` of the file's `margin` on the reference's, over the rows where both have one.
+    /// A slope under 1 says the file's decisions are less decided; an offset says it leans.
+    pub margin_fit: Option<Fit>,
+    /// Set for every file but the control when the report names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Control>,
     pub mean_p_call_on_reference_calls: MeanPair,
     pub lost_rows: Vec<RowRef>,
     pub gained_rows: Vec<RowRef>,

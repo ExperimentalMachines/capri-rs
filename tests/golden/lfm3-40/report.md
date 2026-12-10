@@ -1,23 +1,27 @@
 # Tool decision report
 
-Greedy decoding, one turn, no tool is run. Each suite's rows: `search` 40 (needs_tool 19, no_tool 14, no_target 7).
+Greedy decoding, one turn, no tool is run. Each suite's rows: `search` 40 (needs_tool 19, no_tool 14, no_target 7). The terms are explained at the end.
 
 ## search
 
-- **LFM3-1.7B-Q4_K_M.gguf lost 2 of 34 calls against its source** (0 on rows that need a tool), gained 1 (1 on rows that do not), and switched tool on 0. Same decision on 37 of 40 rows. Mean p(call) on the reference's calling rows: 1.0 reference, 0.97 file.
-- **lfm_3_1_7b_xnnpack_8da4w.pte lost 0 of 34 calls against its source** (0 on rows that need a tool), gained 1 (0 on rows that do not), and switched tool on 0. Same decision on 39 of 40 rows. Mean p(call) on the reference's calling rows: 1.0 reference, 0.999 file.
+- **LFM3-1.7B-Q4_K_M.gguf lost 2 of 34 calls against its source** (0 on rows that need a tool) and gained 1 (1 on rows that do not): churn 3/40 (3–20%), net -1, exact p = 1.0. Switched tool on 0. Mean p(call) on the reference's calling rows: 1.0 reference, 0.97 file.
+- **lfm_3_1_7b_xnnpack_8da4w.pte lost 0 of 34 calls against its source** (0 on rows that need a tool) and gained 1 (0 on rows that do not): churn 1/40 (0–13%), net +1, exact p = 1.0. Switched tool on 0. Mean p(call) on the reference's calling rows: 1.0 reference, 0.999 file.
 
 | Metric | reference | LFM3-1.7B-Q4_K_M.gguf | lfm_3_1_7b_xnnpack_8da4w.pte |
 |---|---|---|---|
-| Called when needed | 19/19 | 19/19 | 19/19 |
-| Called when not needed | 9/14 | 8/14 | 9/14 |
-| Called, either fine | 6/7 | 6/7 | 7/7 |
-| Wrong tool | 0/19 | 0/19 | 0/19 |
-| Bad arguments | 0/34 | 0/33 | 0/35 |
-| Claimed use, no call | 0/40 | 0/40 | 0/40 |
-| Malformed call | 0/40 | 0/40 | 0/40 |
-| Hit token limit | 1/40 | 2/40 | 0/40 |
-| Correct without a call | 5/5 | 4/6 | 4/5 |
+| No answer | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
+| Called when needed | 19/19 (83–100%) | 19/19 (83–100%) | 19/19 (83–100%) |
+| Called when not needed | 9/14 (39–84%) | 8/14 (33–79%) | 9/14 (39–84%) |
+| Called, either fine | 6/7 (49–97%) | 6/7 (49–97%) | 7/7 (65–100%) |
+| Sensitivity | 1.62 | 1.79 | 1.62 |
+| Bias | -1.15 | -1.06 | -1.15 |
+| Answered when needed | 0/19 (0–17%) | 0/19 (0–17%) | 0/19 (0–17%) |
+| Wrong tool | 0/19 (0–17%) | 0/19 (0–17%) | 0/19 (0–17%) |
+| Bad arguments | 0/34 (0–10%) | 0/33 (0–10%) | 0/35 (0–10%) |
+| Claimed use, no call | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
+| Malformed call | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
+| Hit token limit | 1/40 (0–13%) | 2/40 (1–16%) | 0/40 (0–9%) |
+| Correct without a call | 5/5 (57–100%) | 4/6 (30–90%) | 4/5 (38–96%) |
 | Mean p(call), needed | 1.0 | 1.0 | 0.999 |
 | Mean p(call), not needed | 0.643 | 0.615 | 0.642 |
 | Median s | 51.77 | 7.99 | 11.55 |
@@ -43,4 +47,10 @@ Needed: called that tool, of the rows that need it (a row that accepts several t
 |---|---|---|---|---|---|---|---|---|---|
 | web_search | 19/19 | 9/14 | 9 | 19/19 | 8/14 | 8 | 19/19 | 9/14 | 9 |
 
+## Reading the numbers
+
 p(call) is the probability of the call-opening token at the first reply token after any think block. Bad arguments: a call whose arguments fail the tool's JSON schema (unknown argument names included) or miss what the case requires. Correct is graded only on replies that answered without a call.
+
+A count is followed by the 95% Wilson interval of its rate, in brackets. No answer: the engine failed on the row (a prompt longer than its context, for one); such rows are left out of every other number. Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; bias (c): which way the engine leans, negative towards calling. Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question.
+
+Against the reference, over the rows both answered: churn is the rows whose decision flipped, calls lost plus calls gained; net is gained minus lost. Exact p is the two-sided exact McNemar test on lost against gained: how likely a split at least this uneven is when a flipped row is as likely to lose its call as to gain one. A large p says the flips show no direction, not that there are none.
