@@ -1,9 +1,9 @@
 //! The client for the Python half, against a fake that speaks the protocol of docs/engines.md.
 #![cfg(unix)]
-use capri_core::run::{Generation, Settings};
+use capri_core::run::{Description, Generation, Settings};
 use capri_core::suites;
 use capri_engines::python::{Python, Start, SCRIPT};
-use capri_engines::Engine;
+use capri_engines::{Engine, Failure};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -50,10 +50,14 @@ fn starts_the_script_and_speaks_the_protocol() {
     assert_eq!(python.render(q).unwrap(), "<|user|>rendered<|assistant|>");
 
     let settings = Settings { max_new: 12, call_token: Some("<tool_call>".into()), stop_strings: vec!["<|im_end|>".into(), "<|eos|>".into()] };
-    let g = python.reference(&settings).generate("a prompt\nwith \"quotes\" and \u{2028}").unwrap();
+    let mut reference = python.reference(&settings);
+    let described = reference.describe().unwrap();
+    assert_eq!(described, Description { library: "transformers".into(), version: "4.0".into(), build: "torch 2.0".into(), device: "cpu".into(), dtype: "float32".into(), n_ctx: Some(128_000) });
+    let g = reference.generate("a prompt\nwith \"quotes\" and \u{2028}").unwrap();
     let expected = Generation {
         pieces: vec!["<tool_call>".into(), r#"{"name": "web_search", "arguments": {"query": "x"}}"#.into(), "</tool_call>".into(), "<|eos|>".into()],
         p_call: vec![Some(0.75), Some(0.0), Some(0.0), Some(0.0)],
+        call_margin: vec![Some(1.5), Some(-20.25), None, Some(-3.0)],
         text: r#"<tool_call>{"name": "web_search", "arguments": {"query": "x"}}</tool_call>"#.into(),
         stopped: true,
         prompt_tokens: 7,
@@ -71,6 +75,7 @@ fn starts_the_script_and_speaks_the_protocol() {
         vec![
             json!({"op": "info"}),
             json!({"op": "render", "messages": q.messages, "tools": q.tools}),
+            json!({"op": "describe"}),
             json!({"op": "generate", "prompt": "a prompt\nwith \"quotes\" and \u{2028}", "max_new": 12, "call_token": "<tool_call>", "stop_strings": ["<|im_end|>", "<|eos|>"]}),
         ]
     );
@@ -83,10 +88,13 @@ fn an_error_answer_and_a_dead_child_are_errors_that_say_what_was_asked() {
     let settings = Settings { max_new: 1, call_token: None, stop_strings: vec![] };
     let mut reference = python.reference(&settings);
     assert!(reference.generate("p").is_ok());
-    assert_eq!(reference.generate("FAKE-ERROR").unwrap_err(), "the Python half could not generate: the model is on fire");
+    // An error the child does not call the case's own is the engine's: nothing says the next prompt fares better.
+    assert_eq!(reference.generate("FAKE-ERROR").unwrap_err(), Failure::Engine("the Python half could not generate: the model is on fire".into()));
     // After an error answer the child still answers.
     assert!(reference.generate("p").is_ok());
-    let message = reference.generate("FAKE-STOP").unwrap_err();
+    assert_eq!(reference.generate("FAKE-CASE").unwrap_err(), Failure::Case("RuntimeError: this prompt is too long".into()));
+    assert!(reference.generate("p").is_ok());
+    let Failure::Engine(message) = reference.generate("FAKE-STOP").unwrap_err() else { panic!("a dead child is the case's failure") };
     assert!(message.starts_with("the Python half stopped during generate (") && message.contains('3'), "{message}");
     assert!(python.info().is_err());
 

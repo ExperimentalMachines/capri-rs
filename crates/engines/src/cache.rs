@@ -1,7 +1,7 @@
 //! An engine's rows on disk: `<name>.jsonl`, one row per line with the `key` of the prompt and
 //! settings it answered. Port of `cli._cached_run`, split in two so that an engine is loaded only
 //! when a row is missing.
-use crate::Engine;
+use crate::{Engine, Failure};
 use capri_core::model::{Case, Row, Rows};
 use capri_core::run;
 use serde_json::json;
@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-/// What a run asks every engine: the cases, and for each case id its prompt and the key of that
-/// prompt and the settings.
+/// What a run asks one engine: the cases, and for each case id its prompt and the key of that
+/// prompt, the settings and the engine.
 #[derive(Clone, Copy)]
 pub struct Asked<'a> {
     pub questions: &'a [Case],
@@ -51,7 +51,8 @@ impl<'a> Cache<'a> {
     }
 
     /// Runs the cases that have no row through the engine. Each row is appended and flushed as
-    /// it lands, so a run that stops keeps what it has.
+    /// it lands, so a run that stops keeps what it has. A row with `error` is kept and reused like
+    /// any other: to ask again, take its line out of the file.
     pub fn fill(&mut self, engine: &mut dyn Engine) -> Result<(), String> {
         let Asked { questions, prompts, keys } = self.asked;
         let missing: Vec<&Case> = questions.iter().filter(|q| !self.have.contains_key(&q.id)).collect();
@@ -71,14 +72,24 @@ impl<'a> Cache<'a> {
             let (Some(prompt), Some(key)) = (prompts.get(&q.id), keys.get(&q.id)) else {
                 return Err(format!("no prompt for case {}", q.id));
             };
-            let mut row = run::row(q, prompt, &engine.generate(prompt).map_err(|e| format!("case {}: {e}", q.id))?);
+            // A case the engine could not answer keeps its place as a row that says why; an
+            // engine that is gone stops the run, and Python stops on both.
+            let mut row = match engine.generate(prompt) {
+                Ok(generation) => run::row(q, prompt, &generation),
+                Err(Failure::Case(error)) => run::failed(q, error),
+                Err(Failure::Engine(error)) => return Err(format!("case {}: {error}", q.id)),
+            };
             row.extra.insert("key".into(), json!(key));
             let line = serde_json::to_string(&row).map_err(|e| format!("case {}: {e}", q.id))?;
             file.write_all(format!("{line}\n").as_bytes()).and_then(|()| file.flush()).map_err(wrong)?;
-            let called = row.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(",");
-            let p = row.p_call.map_or("  n/a".to_string(), |p| format!("{p:.3}"));
             let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
-            eprintln!("  {:<40} {:<14} p={p} {:?}", short(&q.id, 40), if called.is_empty() { "-" } else { &called }, short(&q.question, 60));
+            if let Some(error) = &row.error {
+                eprintln!("  {:<40} error: {error}", short(&q.id, 40));
+            } else {
+                let called = row.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(",");
+                let p = row.p_call.map_or("  n/a".to_string(), |p| format!("{p:.3}"));
+                eprintln!("  {:<40} {:<14} p={p} {:?}", short(&q.id, 40), if called.is_empty() { "-" } else { &called }, short(&q.question, 60));
+            }
             self.have.insert(q.id.clone(), row);
         }
         Ok(())

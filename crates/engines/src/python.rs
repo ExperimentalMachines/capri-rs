@@ -1,9 +1,9 @@
 //! The Python half as a child process: it renders prompts with the reference's chat template and
 //! runs the unquantised reference. The protocol is in `docs/engines.md`; the script is
 //! `python/capri_ref.py`, compiled into this crate and written out before it is started.
-use crate::Engine;
+use crate::{Engine, Failure};
 use capri_core::model::Case;
-use capri_core::run::{Generation, Settings};
+use capri_core::run::{Description, Generation, Settings};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -61,8 +61,10 @@ impl Python {
         }
     }
 
-    /// One request, one answer: the value under `ok`, or the child's own message as the error.
-    fn ask<T: DeserializeOwned>(&mut self, request: Value) -> Result<T, String> {
+    /// One request, one answer: the value under `ok`, or the child's own message as the failure.
+    /// The failure is the case's when the child says so (`"case": true`); a child that is gone
+    /// or answers with something else is the engine's.
+    fn ask<T: DeserializeOwned>(&mut self, request: Value) -> Result<T, Failure> {
         let op = request["op"].as_str().unwrap_or_default().to_string();
         let sent = writeln!(self.stdin, "{request}").and_then(|()| self.stdin.flush());
         let mut line = String::new();
@@ -70,28 +72,33 @@ impl Python {
         if sent.is_err() || !matches!(read, Ok(n) if n > 0) {
             // A child that has gone said why on stderr; its exit status is what is left to add.
             let status = self.child.wait().map_or_else(|e| e.to_string(), |s| s.to_string());
-            return Err(format!("the Python half stopped during {op} ({status})"));
+            return Err(Failure::Engine(format!("the Python half stopped during {op} ({status})")));
         }
         #[derive(Deserialize)]
-        #[serde(rename_all = "lowercase")]
+        #[serde(untagged)]
         enum Answer<T> {
-            Ok(T),
-            Error(String),
+            Ok { ok: T },
+            Error {
+                error: String,
+                #[serde(default)]
+                case: bool,
+            },
         }
         match serde_json::from_str(&line) {
-            Ok(Answer::Ok(value)) => Ok(value),
-            Ok(Answer::Error(message)) => Err(format!("the Python half could not {op}: {message}")),
-            Err(e) => Err(format!("the Python half answered {op} with something else ({e}): {}", line.trim_end().chars().take(200).collect::<String>())),
+            Ok(Answer::Ok { ok }) => Ok(ok),
+            Ok(Answer::Error { error, case: true }) => Err(Failure::Case(error)),
+            Ok(Answer::Error { error, case: false }) => Err(Failure::Engine(format!("the Python half could not {op}: {error}"))),
+            Err(e) => Err(Failure::Engine(format!("the Python half answered {op} with something else ({e}): {}", line.trim_end().chars().take(200).collect::<String>()))),
         }
     }
 
     pub fn info(&mut self) -> Result<Info, String> {
-        self.ask(json!({"op": "info"}))
+        self.ask(json!({"op": "info"})).map_err(Failure::message)
     }
 
     /// The case's conversation and tools as the prompt every engine is given.
     pub fn render(&mut self, q: &Case) -> Result<String, String> {
-        self.ask(json!({"op": "render", "messages": q.messages, "tools": q.tools}))
+        self.ask(json!({"op": "render", "messages": q.messages, "tools": q.tools})).map_err(Failure::message)
     }
 
     /// The unquantised reference as an engine. The model is loaded on the first prompt.
@@ -114,7 +121,14 @@ pub struct Reference<'a> {
 }
 
 impl Engine for Reference<'_> {
-    fn generate(&mut self, prompt: &str) -> Result<Generation, String> {
+    /// transformers and torch as the child has them, the device `auto` comes to, the dtype, and
+    /// the longest input the model's configuration names. The child imports torch for this and
+    /// loads no weights.
+    fn describe(&mut self) -> Result<Description, String> {
+        self.python.ask(json!({"op": "describe"})).map_err(Failure::message)
+    }
+
+    fn generate(&mut self, prompt: &str) -> Result<Generation, Failure> {
         let Settings { max_new, call_token, stop_strings } = &self.settings;
         self.python.ask(json!({"op": "generate", "prompt": prompt, "max_new": max_new, "call_token": call_token, "stop_strings": stop_strings}))
     }

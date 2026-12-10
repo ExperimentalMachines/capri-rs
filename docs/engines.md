@@ -8,8 +8,19 @@ running the reference with transformers.
 ## One shape for every engine
 
 An engine takes the prompt text and answers with a `Generation` (`crates/core/src/run.rs`):
-`pieces`, `p_call`, `text`, `stopped`, `prompt_tokens`, `seconds`. `run::row` turns a case, its
-prompt and a `Generation` into the row the cache and the report keep. No engine parses calls.
+`pieces`, `p_call`, `call_margin`, `text`, `stopped`, `prompt_tokens`, `seconds`. `run::row` turns a
+case, its prompt and a `Generation` into the row the cache and the report keep. No engine parses calls.
+
+An engine (`capri_engines::Engine`) is made without loading anything and does two things:
+
+- `describe()`: a `run::Description` (`library`, `version`, `build`, `device`, `dtype`, `n_ctx`),
+  read without loading the weights and the same before and after they are loaded. It is part of
+  every row's key and is written to `settings.engines` in the report.
+- `generate(prompt)`: a `Generation`, or a `Failure`. `Failure::Case`: this prompt got no reply (it
+  does not fit the context, the reply ran out of context, the library refused it) and the next
+  prompt can be asked; the case gets `run::failed`'s row, with `error`, no calls and an empty
+  reply. `Failure::Engine`: the model did not load or the engine is gone; the run stops, with the
+  rows it has on disk. The model is loaded on the first `generate`.
 
 The engine does what `capri/cli.py` asks of one in `run_engine`:
 
@@ -17,7 +28,9 @@ The engine does what `capri/cli.py` asks of one in `run_engine`:
 - `call_id`: the id of `settings.call_token` when it is one token, else of the first of
   `parse::CALL_OPENERS` that is; `stop_ids`: the ids of the stop strings that are one token;
 - decode greedily: at each step record the probability of `call_id` (softmax over the whole
-  vocabulary, in float64), take the arg-max token, stop after a stop token or `max_new` tokens;
+  vocabulary, in float64) and its margin (its logit minus the largest other logit, the difference
+  in float64; null when that is not a number), take the arg-max token, stop after a stop token or
+  `max_new` tokens;
 - `pieces`: each new token decoded on its own; `text`: the new tokens that are not stop tokens,
   decoded together; `stopped`: whether the last token is a stop token.
 
@@ -34,8 +47,10 @@ and answers one JSON line per JSON line on stdin. Anything it prints for people 
 |---|---|
 | `{"op": "info"}` | `{"ok": {"chat_template": str, "eos_token": str or null}}` |
 | `{"op": "render", "messages": [...], "tools": [...]}` | `{"ok": "<prompt>"}` |
+| `{"op": "describe"}` | `{"ok": <Description>}`: transformers and torch versions, the device `auto` comes to, the dtype, the configuration's `max_position_embeddings` or null. Imports torch, loads no weights. |
 | `{"op": "generate", "prompt": str, "max_new": int, "call_token": str or null, "stop_strings": [...]}` | `{"ok": <Generation>}` |
-| anything it cannot do | `{"error": "<message>"}` |
+| a `generate` the loaded model raised on | `{"error": "<message>", "case": true}`: this case's failure, the next prompt can be asked |
+| anything else it cannot do | `{"error": "<message>"}`: the run stops |
 
 The tokenizer is loaded at start, the model on the first `generate`. `render` is
 `apply_chat_template(messages, tools=tools, add_generation_prompt=True, tokenize=False,
@@ -54,8 +69,12 @@ then `python3`) and `--prompts FILE` (`{"id", "prompt"}` lines someone else rend
 - The call token is `--call-token`, else the first of `CALL_OPENERS` found in the template source.
 - Stop strings are `run::STOP_STRINGS` and the tokenizer's end-of-sequence token.
 - Each engine's rows are kept in `<out>/<name>.jsonl`, one per line with its `key`, appended and
-  flushed as each lands. A row is reused when its key is `run::key` of today's prompt and settings.
-  The key is versioned: Python capri's caches are never reused.
+  flushed as each lands. A row is reused when its key is `run::key` of today's prompt, settings and
+  engine description, so another `--n-ctx`, device, dtype or library version generates again.
+  The key is versioned: Python capri's caches are never reused. A row with `error` is kept and
+  reused like any other; to ask a case again, take its line out of the file.
+- A `.gguf` case whose prompt is longer than the context, or whose reply runs out of it, is a row
+  with `error`; llama.cpp makes the context a multiple of 256 tokens, and that length is the limit.
 - The report is `report::build` with `settings` filled in as the Python capri fills it.
 - `.pte` files and driving a phone are not ported yet: refuse them with a message that says so.
 

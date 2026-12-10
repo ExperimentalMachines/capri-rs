@@ -8,10 +8,14 @@
 the saved rows carry the Python cache key of today's prompt. `generate`: the first K cases of each
 suite through the script and then through `cli.run_engine` with `capri.engines.HF`, one after the
 other so the model is never loaded twice, and the rows compared in every field but `seconds`.
-Exit status 1 when a prompt or a row differs.
+`call_margin`, which the Python capri has no field for, is compared at every step with the margin
+of the logits `HF.generate` read (the call token's logit minus the largest other, in numpy).
+Exit status 1 when a prompt, a row or a margin differs.
 """
 import argparse, json, subprocess, sys
 from pathlib import Path
+
+import numpy as np
 
 import _capri  # noqa: F401
 from capri import cli, suites
@@ -104,26 +108,40 @@ def generate(a):
     kwargs = json.loads(a.template_kwargs)
     same_prompts = all(cli.render(tok, template, q, kwargs) == prompts[q["id"]] for q in qs)
     engine = engines.HF(a.reference, tok, a.device, a.dtype)
-    theirs = list(cli.run_engine(engine, qs, prompts, a.max_tokens, a.call_token, (*cli.STOP_STRINGS, tok.eos_token)))
+    # Keep the logits of each model.generate that HF.generate runs: one tuple of steps per case.
+    kept, real = [], engine.model.generate
+    engine.model.generate = lambda *args, **kwargs: (kept.append(g := real(*args, **kwargs)), g)[1]
+    call_id = engine.token_id(a.call_token) if a.call_token else next(
+        (i for o in cli.CALL_OPENERS if (i := engine.token_id(o)) is not None), None)
+    theirs, expected = [], []
+    for q in qs:
+        theirs.append(next(cli.run_engine(engine, [q], prompts, a.max_tokens, a.call_token, (*cli.STOP_STRINGS, tok.eos_token))))
+        steps = [np.asarray(l[0].float().cpu(), dtype=np.float64) for l in kept.pop().logits]
+        expected.append([None if call_id is None else float(l[call_id] - np.delete(l, call_id).max()) for l in steps])
 
     saved = saved_rows(a.saved) if a.saved else {}
-    bad = 0
-    for q, m, t in zip(qs, mine, theirs):
+    bad = off = 0
+    for q, m, t, g, e in zip(qs, mine, theirs, made, expected):
         fields = [k for k in sorted(set(m) | set(t)) if k != "seconds" and m.get(k) != t.get(k)]
         bad += bool(fields)
+        off += g["call_margin"] != e
+        chosen = [x is not None and x > 0 for x in g["call_margin"]] == [call_id is not None and p == a.call_token for p in g["pieces"]]
         line = f"{q['id'][:44]:<44} {'same row' if not fields else 'DIFFERS in ' + ', '.join(fields)}" \
-               f"   p_call {m['p_call']!r} new_tokens {m['new_tokens']} seconds {m['seconds']} vs {t['seconds']}"
+               f"   p_call {m['p_call']!r} new_tokens {m['new_tokens']} seconds {m['seconds']} vs {t['seconds']}" \
+               f"   margins {'same' if g['call_margin'] == e else 'DIFFER'} at {len(e)} steps" \
+               f" ({'positive exactly at the call token' if chosen else 'sign and chosen token DISAGREE'})"
         if q["id"] in saved:
             s = saved[q["id"]]
             line += "   saved row: " + ", ".join(f"{k} {'same' if s.get(k) == m[k] else 'DIFFERS'}" for k in ("calls", "reply"))
         print(line)
     print(f"rows equal to cli.run_engine's in every field but seconds   {len(qs) - bad} of {len(qs)}"
           f"   (eos token {eos!r}, prompts {'equal' if same_prompts else 'DIFFER'})")
+    print(f"call_margin equal to the margin of HF.generate's logits at every step   {len(qs) - off} of {len(qs)}")
     if saved:
         on = [(m, saved[q["id"]]) for q, m in zip(qs, mine) if q["id"] in saved]
         print(f"same calls as the saved rows {sum(m['calls'] == s['calls'] for m, s in on)} of {len(on)}, "
               f"same reply {sum(m['reply'] == s['reply'] for m, s in on)} of {len(on)}   ({a.saved})")
-    return not bad and same_prompts
+    return not bad and not off and same_prompts
 
 
 if __name__ == "__main__":
