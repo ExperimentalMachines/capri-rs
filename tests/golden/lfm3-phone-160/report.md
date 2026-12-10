@@ -20,8 +20,6 @@ Greedy decoding, one turn, no tool is run. Each suite's rows: `search` 160 (need
 | Malformed call | 0/160 (0–2%) |
 | Hit token limit | 2/160 (0–4%) |
 | Correct without a call | 19/23 (63–93%) |
-| Mean p(call), needed | n/a |
-| Mean p(call), not needed | n/a |
 | Median s | 10.27 |
 
 ## Per tool
@@ -36,4 +34,4 @@ Needed: called that tool, of the rows that need it (a row that accepts several t
 
 p(call) is the probability of the call-opening token at the first reply token after any think block. Bad arguments: a call whose arguments fail the tool's JSON schema (unknown argument names included) or miss what the case requires. Correct is graded only on replies that answered without a call.
 
-A count is followed by the 95% Wilson interval of its rate, in brackets. No answer: the engine failed on the row (a prompt longer than its context, for one); such rows are left out of every other number. Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; bias (c): which way the engine leans, negative towards calling. Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question.
+A count is followed by the 95% Wilson interval of its rate, in brackets. No answer: the engine failed on the row (a prompt longer than its context, for one); such rows are left out of every other number. Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; bias (c): which way the engine leans, negative towards calling. Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question. A metric that no engine has a number for in a suite has no line in that suite's table.

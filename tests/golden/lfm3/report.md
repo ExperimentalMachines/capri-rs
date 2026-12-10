@@ -10,19 +10,11 @@ Greedy decoding, one turn, no tool is run. Each suite's rows: `bfcl_irrelevance`
 | Metric | reference | LFM3-1.7B-Q4_K_M.gguf | lfm_3_1_7b_xnnpack_8da4w.pte |
 |---|---|---|---|
 | No answer | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
-| Called when needed | n/a | n/a | n/a |
 | Called when not needed | 2/40 (1–16%) | 3/40 (3–20%) | 2/40 (1–16%) |
-| Called, either fine | n/a | n/a | n/a |
-| Sensitivity | n/a | n/a | n/a |
-| Bias | n/a | n/a | n/a |
-| Answered when needed | n/a | n/a | n/a |
-| Wrong tool | n/a | n/a | n/a |
 | Bad arguments | 0/2 (0–66%) | 0/3 (0–56%) | 0/2 (0–66%) |
 | Claimed use, no call | 0/40 (0–9%) | 1/40 (0–13%) | 0/40 (0–9%) |
 | Malformed call | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
 | Hit token limit | 1/40 (0–13%) | 1/40 (0–13%) | 2/40 (1–16%) |
-| Correct without a call | n/a | n/a | n/a |
-| Mean p(call), needed | n/a | n/a | n/a |
 | Mean p(call), not needed | 0.05 | 0.077 | 0.051 |
 | Median s | 31.75 | 18.63 | 11.46 |
 
@@ -51,19 +43,11 @@ lfm_3_1_7b_xnnpack_8da4w.pte, calls gained:
 | Metric | reference | LFM3-1.7B-Q4_K_M.gguf | lfm_3_1_7b_xnnpack_8da4w.pte |
 |---|---|---|---|
 | No answer | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
-| Called when needed | n/a | n/a | n/a |
 | Called when not needed | 2/40 (1–16%) | 3/40 (3–20%) | 2/40 (1–16%) |
-| Called, either fine | n/a | n/a | n/a |
-| Sensitivity | n/a | n/a | n/a |
-| Bias | n/a | n/a | n/a |
-| Answered when needed | n/a | n/a | n/a |
-| Wrong tool | n/a | n/a | n/a |
 | Bad arguments | 0/2 (0–66%) | 0/3 (0–56%) | 0/2 (0–66%) |
 | Claimed use, no call | 0/40 (0–9%) | 0/40 (0–9%) | 0/40 (0–9%) |
 | Malformed call | 1/40 (0–13%) | 0/40 (0–9%) | 0/40 (0–9%) |
 | Hit token limit | 6/40 (7–29%) | 5/40 (6–26%) | 4/40 (4–23%) |
-| Correct without a call | n/a | n/a | n/a |
-| Mean p(call), needed | n/a | n/a | n/a |
 | Mean p(call), not needed | 0.083 | 0.083 | 0.054 |
 | Median s | 55.0 | 13.38 | 18.34 |
 
@@ -80,19 +64,13 @@ LFM3-1.7B-Q4_K_M.gguf, calls gained:
 |---|---|---|---|
 | No answer | 0/16 (0–19%) | 0/16 (0–19%) | 0/16 (0–19%) |
 | Called when needed | 9/16 (33–77%) | 10/16 (39–82%) | 12/16 (50–90%) |
-| Called when not needed | n/a | n/a | n/a |
-| Called, either fine | n/a | n/a | n/a |
-| Sensitivity | n/a | n/a | n/a |
-| Bias | n/a | n/a | n/a |
 | Answered when needed | 3/16 (7–43%) | 2/16 (4–36%) | 2/16 (4–36%) |
 | Wrong tool | 0/9 (0–30%) | 0/10 (0–28%) | 0/12 (0–24%) |
 | Bad arguments | 0/9 (0–30%) | 0/10 (0–28%) | 0/12 (0–24%) |
 | Claimed use, no call | 0/16 (0–19%) | 0/16 (0–19%) | 0/16 (0–19%) |
 | Malformed call | 0/16 (0–19%) | 0/16 (0–19%) | 0/16 (0–19%) |
 | Hit token limit | 4/16 (10–50%) | 5/16 (14–56%) | 3/16 (7–43%) |
-| Correct without a call | n/a | n/a | n/a |
 | Mean p(call), needed | 0.75 | 0.909 | 0.923 |
-| Mean p(call), not needed | n/a | n/a | n/a |
 | Median s | 92.18 | 18.23 | 29.34 |
 
 LFM3-1.7B-Q4_K_M.gguf, calls lost:
@@ -120,7 +98,6 @@ lfm_3_1_7b_xnnpack_8da4w.pte, calls gained:
 | No answer | 0/34 (0–10%) | 0/34 (0–10%) | 0/34 (0–10%) |
 | Called when needed | 14/17 (59–94%) | 16/17 (73–99%) | 15/17 (66–97%) |
 | Called when not needed | 1/17 (1–27%) | 1/17 (1–27%) | 1/17 (1–27%) |
-| Called, either fine | n/a | n/a | n/a |
 | Sensitivity | 2.24 | 2.77 | 2.47 |
 | Bias | 0.26 | 0.0 | 0.15 |
 | Answered when needed | 1/17 (1–27%) | 1/17 (1–27%) | 1/17 (1–27%) |
@@ -129,7 +106,6 @@ lfm_3_1_7b_xnnpack_8da4w.pte, calls gained:
 | Claimed use, no call | 0/34 (0–10%) | 0/34 (0–10%) | 1/34 (0–15%) |
 | Malformed call | 0/34 (0–10%) | 0/34 (0–10%) | 0/34 (0–10%) |
 | Hit token limit | 4/34 (5–27%) | 0/34 (0–10%) | 0/34 (0–10%) |
-| Correct without a call | n/a | n/a | n/a |
 | Mean p(call), needed | 0.999 | 0.941 | 0.884 |
 | Mean p(call), not needed | 0.063 | 0.067 | 0.059 |
 | Median s | 34.25 | 12.5 | 22.0 |
@@ -213,6 +189,6 @@ Needed: called that tool, of the rows that need it (a row that accepts several t
 
 p(call) is the probability of the call-opening token at the first reply token after any think block. Bad arguments: a call whose arguments fail the tool's JSON schema (unknown argument names included) or miss what the case requires. Correct is graded only on replies that answered without a call.
 
-A count is followed by the 95% Wilson interval of its rate, in brackets. No answer: the engine failed on the row (a prompt longer than its context, for one); such rows are left out of every other number. Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; bias (c): which way the engine leans, negative towards calling. Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question.
+A count is followed by the 95% Wilson interval of its rate, in brackets. No answer: the engine failed on the row (a prompt longer than its context, for one); such rows are left out of every other number. Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; bias (c): which way the engine leans, negative towards calling. Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question. A metric that no engine has a number for in a suite has no line in that suite's table.
 
 Against the reference, over the rows both answered: churn is the rows whose decision flipped, calls lost plus calls gained; net is gained minus lost. Exact p is the two-sided exact McNemar test on lost against gained: how likely a split at least this uneven is when a flipped row is as likely to lose its call as to gain one. A large p says the flips show no direction, not that there are none.

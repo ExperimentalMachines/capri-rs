@@ -88,7 +88,8 @@ fn markdown_states_the_control_the_margins_and_the_rows_left_out() {
     has("\n  - 1 rows left out: the reference or this file gave no answer.\n");
     has("| No answer | 0/8 (0–32%) | 0/8 (0–32%) | 1/8 (2–47%) |");
     has("| Called when needed | 8/8 (68–100%) | 7/8 (53–98%) | 4/7 (25–84%) |");
-    has("| Sensitivity | n/a | n/a | n/a |");
+    // Every case needs a tool, so nothing has a sensitivity or a rate on the rows that need none: no such lines.
+    assert!(!md.contains("| Sensitivity |") && !md.contains("| Called when not needed |") && md.contains("| Answered when needed | 0/8 (0–32%) |"), "{md}");
     has("\nThe control is the same model unquantised, run in the files' engine");
     has("\nThe decision margin is the call token's logit minus the largest other logit");
     // The flags ride on each row, and the reason an engine gave no answer stays the row's.

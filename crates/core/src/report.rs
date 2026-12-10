@@ -195,7 +195,8 @@ fn notes(report: &Report) -> Vec<String> {
          (a prompt longer than its context, for one); such rows are left out of every other number. \
          Sensitivity (d′): how far calling separates the rows that need a tool from the rows that need none, 0 when it does not; \
          bias (c): which way the engine leans, negative towards calling. \
-         Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question."
+         Answered when needed: of the rows that need a tool, the replies without a call that neither say they cannot nor end with a question. \
+         A metric that no engine has a number for in a suite has no line in that suite's table."
             .to_string(),
     ];
     if diffs().next().is_some() {
@@ -253,7 +254,14 @@ pub fn markdown(report: &Report) -> String {
         }
         // One column per engine, so reference, file on the laptop and file on the phone sit side by side.
         let header = std::iter::once("Metric".to_string()).chain(by_engine.keys().cloned()).collect();
-        let rows = SUMMARY_COLUMNS.iter().map(|(title, cell)| std::iter::once(title.to_string()).chain(by_engine.values().map(cell)).collect()).collect();
+        // A metric no engine has a number for (a suite with no row that needs a tool, say) has no line.
+        let cells = |cell: &fn(&Summary) -> String| by_engine.values().map(cell).collect::<Vec<_>>();
+        let rows = SUMMARY_COLUMNS
+            .iter()
+            .map(|(title, cell)| (title, cells(cell)))
+            .filter(|(_, cells)| cells.iter().any(|c| c != "n/a"))
+            .map(|(title, cells)| std::iter::once(title.to_string()).chain(cells).collect())
+            .collect();
         out.push(String::new());
         out.extend(table(header, rows));
         out.push(String::new());
