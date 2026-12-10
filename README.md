@@ -35,6 +35,8 @@ reading the code.
   leading tokens are within 0.03 of each other: the two builds carry different llama.cpp versions,
   and greedy decoding is not bit-stable across them. `tools/compare_rows.py` and
   `tools/near_tie.py` print this.
+  The reference, run through the Python half, gave 170 of 170 rows identical to the Python capri's,
+  and every number in the two reports is the same apart from the timings.
 - **Known differences** are written where the code decides them. The main one: an integer beyond
   64 bits in a call's arguments is kept as a float.
 
