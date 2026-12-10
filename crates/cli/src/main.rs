@@ -94,7 +94,7 @@ struct RunArgs {
     #[arg(long, value_name = "FILE.jsonl")]
     prompts: Option<PathBuf>,
     /// The engine that is the control: the same model unquantised, in the files' engine (an F16
-    /// .gguf). Every other file's flips are then also read as the excess over the control's
+    /// .gguf). Every other file's churn is then also read as the excess over the control's
     #[arg(long, value_name = "NAME")]
     control: Option<String>,
     #[arg(long, default_value = "capri-out")]
@@ -112,7 +112,7 @@ struct ReportArgs {
     #[arg(long, value_name = "FILE.jsonl")]
     phone: Vec<PathBuf>,
     /// The engine that is the control: the same model unquantised, in the files' engine (an F16
-    /// .gguf). Every other file's flips are then also read as the excess over the control's
+    /// .gguf). Every other file's churn is then also read as the excess over the control's
     #[arg(long, value_name = "NAME")]
     control: Option<String>,
     #[arg(long, default_value = "capri-out")]

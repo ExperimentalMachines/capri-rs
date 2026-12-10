@@ -1,5 +1,6 @@
-//! The data every module shares. Field names are the JSON keys the Python capri reads and writes,
-//! so its row caches and reports load here unchanged.
+//! The data every module shares. Cases and rows keep the JSON keys the Python capri reads and
+//! writes, so its row caches load here unchanged. The report's shape is this build's own since the
+//! tag `python-parity`: `docs/additions.md`.
 use crate::stats::{self, Fit};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -171,13 +172,10 @@ pub struct Flags {
     /// Why the engine gave no answer, as the row says it; null when it answered. A row with an
     /// error is left out of every rate. The reason rather than a yes or no, so that merging the
     /// flags into the row in the report keeps it.
-    #[serde(default)]
     pub error: Option<String>,
     /// No call, and the reply ends with a question mark. A candidate rule.
-    #[serde(default)]
     pub asked: bool,
     /// No call, and the reply neither says it cannot nor asks: it answered from what it knows.
-    #[serde(default)]
     pub answered: bool,
 }
 
