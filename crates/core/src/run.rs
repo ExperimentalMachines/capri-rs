@@ -29,6 +29,11 @@ pub struct Generation {
     /// The probability of the call-opening token at each step: one per piece, `None` when the
     /// engine has no such token.
     pub p_call: Vec<Option<f64>>,
+    /// The call-opening token's logit minus the largest other logit at each step: one per piece,
+    /// `None` when the engine has no such token. Positive when the token was chosen, negative
+    /// when another was, zero when it tied for the largest (the engine then took the lower id).
+    #[serde(default)]
+    pub call_margin: Vec<Option<f64>>,
     /// The new tokens decoded together, stop tokens left out.
     pub text: String,
     /// Whether a stop token ended the reply. False: it ran into `max_new`.
@@ -37,18 +42,25 @@ pub struct Generation {
     pub seconds: f64,
 }
 
-/// p(call) at the first reply token that is not inside a think block and not whitespace.
-pub fn decision_p(pieces: &[String], p: &[Option<f64>], mut in_think: bool) -> Option<f64> {
-    for (piece, prob) in pieces.iter().zip(p) {
+/// The step at which the model decides: the first reply token that is not inside a think block
+/// and not whitespace. `p_call`, `margin` and `decision_piece` of a row are all read at this step.
+pub fn decision_step(pieces: &[String], mut in_think: bool) -> Option<usize> {
+    for (step, piece) in pieces.iter().enumerate() {
         if piece.contains("<think>") {
             in_think = true;
         } else if piece.contains("</think>") {
             in_think = false;
         } else if !in_think && !py_strip(piece).is_empty() {
-            return *prob;
+            return Some(step);
         }
     }
     None
+}
+
+/// p(call) at the decision step. As Python's `zip(pieces, p)`, it looks no further than the
+/// shorter of the two.
+pub fn decision_p(pieces: &[String], p: &[Option<f64>], in_think: bool) -> Option<f64> {
+    decision_step(&pieces[..pieces.len().min(p.len())], in_think).and_then(|step| p[step])
 }
 
 /// One case, its prompt and what the engine generated -> the row the cache and the report keep.
@@ -60,34 +72,72 @@ pub fn row(q: &Case, prompt: &str, g: &Generation) -> Row {
     let mut extra = Map::new();
     extra.insert("raw".into(), json!(g.text));
     extra.insert("new_tokens".into(), json!(g.pieces.len()));
+    // A step counts only when the engine gave a p(call) for it, as in `decision_p`.
+    let step = decision_step(&g.pieces[..g.pieces.len().min(g.p_call.len())], in_think);
     Row {
         id: q.id.clone(),
         calls: parse::parse_calls(&reply),
         started: parse::started(&reply),
-        p_call: decision_p(&g.pieces, &g.p_call, in_think),
+        p_call: step.and_then(|step| g.p_call[step]),
         truncated: Some(!g.pieces.is_empty() && !g.stopped),
         prompt_tokens: g.prompt_tokens,
         // `round(seconds, 2)`: the nearest decimal to the exact value, ties to even.
         seconds: format!("{:.2}", g.seconds).parse().unwrap_or(g.seconds),
         reply,
-        margin: None,
-        decision_piece: None,
+        margin: step.and_then(|step| *g.call_margin.get(step)?),
+        decision_piece: step.map(|step| g.pieces[step].clone()),
         error: None,
         extra,
     }
 }
 
+/// The row of a case the engine could not answer: no calls, an empty reply, and why.
+pub fn failed(q: &Case, error: String) -> Row {
+    Row {
+        id: q.id.clone(),
+        calls: Vec::new(),
+        started: false,
+        reply: String::new(),
+        p_call: None,
+        truncated: None,
+        prompt_tokens: 0,
+        seconds: 0.0,
+        margin: None,
+        decision_piece: None,
+        error: Some(error),
+        extra: Map::new(),
+    }
+}
+
+/// What an engine says about itself: enough to tell which build of which library gave a row.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Description {
+    /// The library that ran the model: `llama-cpp-2`, `transformers`.
+    pub library: String,
+    pub version: String,
+    /// What computes under the library: `llama.cpp <commit>`, `torch <version>`.
+    pub build: String,
+    pub device: String,
+    /// The precision of the weights: the file's quantisation, or the dtype the reference was loaded as.
+    pub dtype: String,
+    /// The context length in tokens, when the engine has one.
+    pub n_ctx: Option<u64>,
+}
+
 /// The cache key of a row: a row on disk is reused only when its key is the key of today's
-/// prompt and settings. Versioned, so rows from the Python capri are never taken for these.
+/// prompt, settings and engine. Versioned, so rows from the Python capri are never taken for these.
 ///
-/// Python's `row_key` is the SHA-1 of the same four values as JSON; this one adds the version and
-/// a prefix that says which build wrote the row.
-pub fn key(prompt: &str, max_tokens: usize, call_token: Option<&str>, dtype: &str) -> String {
+/// Python's `row_key` is the SHA-1 of the prompt, the token limit, the call token and the
+/// reference's dtype as JSON. This one takes the engine's own description in place of that dtype,
+/// so a row from another library version, device, precision or context length is generated again;
+/// and it adds the version and a prefix that says which build wrote the row.
+pub fn key(prompt: &str, max_tokens: usize, call_token: Option<&str>, engine: &Description) -> String {
     use sha1::{Digest, Sha1};
-    let hashed = json!([KEY_VERSION, prompt, max_tokens, call_token, dtype]).to_string();
+    let hashed = json!([KEY_VERSION, prompt, max_tokens, call_token, engine]).to_string();
     let hex: String = Sha1::digest(hashed.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     format!("rs{KEY_VERSION}-{hex}")
 }
 
 /// Raise when a change to an engine or to `row` makes rows on disk wrong for the same prompt.
-const KEY_VERSION: u32 = 1;
+/// 2: the key holds the engine's description, and rows carry `margin` and `decision_piece`.
+const KEY_VERSION: u32 = 2;

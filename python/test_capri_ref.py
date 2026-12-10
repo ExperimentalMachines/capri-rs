@@ -226,13 +226,36 @@ def free_run(ref, prompt, max_new):
     raise AssertionError("a word outside the reply stopped it")
 
 
+def recorded_logits(engine):
+    """Makes `engines.HF` keep the logits of each `model.generate` it runs: a list, the last run last."""
+    kept, real = [], engine.model.generate
+
+    def generate_and_keep(*args, **kwargs):
+        g = real(*args, **kwargs)
+        kept.append(g.logits)
+        return g
+
+    engine.model.generate = generate_and_keep
+    return kept
+
+
+def margins(logits, call_id):
+    """The margin at each step, worked out apart from the script: numpy, float64, the call token's column left out."""
+    import numpy as np
+    if call_id is None:
+        return [None] * len(logits)
+    steps = [np.asarray(l[0].float().cpu(), dtype=np.float64) for l in logits]
+    return [float(l[call_id] - np.delete(l, call_id).max()) for l in steps]
+
+
 def test_generation_shape(tiny):
     prompt = "user what is the weather in paris today <|im_end|> assistant"
     with Ref(tiny) as ref:
         g, unused = free_run(ref, prompt, 6)
-        assert set(g) == {"pieces", "p_call", "text", "stopped", "prompt_tokens", "seconds"}
-        assert len(g["pieces"]) == len(g["p_call"]) == 6 and all(p in WORDS for p in g["pieces"])
+        assert set(g) == {"pieces", "p_call", "call_margin", "text", "stopped", "prompt_tokens", "seconds"}
+        assert len(g["pieces"]) == len(g["p_call"]) == len(g["call_margin"]) == 6 and all(p in WORDS for p in g["pieces"])
         assert all(isinstance(p, float) and 0 < p < 1 for p in g["p_call"])
+        assert all(isinstance(m, float) for m in g["call_margin"])
         assert g["prompt_tokens"] == 10 and g["stopped"] is False and g["text"] == " ".join(g["pieces"])
         assert isinstance(g["seconds"], float) and g["seconds"] > 0
         # The same prompt again gives the same answer: nothing is carried from one prompt to the next.
@@ -243,12 +266,42 @@ def test_generation_shape(tiny):
         cut = g["pieces"].index(stop)
         s = ref.ok(**generate(ref, prompt, stop_strings=["<|eot_id|>", stop, None, ""]))
         assert s["pieces"] == g["pieces"][:cut + 1] and s["stopped"] is True and s["text"] == " ".join(g["pieces"][:cut])
-        assert s["p_call"] == g["p_call"][:cut + 1]
+        assert s["p_call"] == g["p_call"][:cut + 1] and s["call_margin"] == g["call_margin"][:cut + 1]
         # No call token named: the first of CALL_OPENERS the vocabulary has. One it lacks: no probability, no fallback.
         assert ref.ok(**generate(ref, prompt, call_token=None, stop_strings=[unused]))["p_call"] == g["p_call"]
         assert ref.ok(**generate(ref, prompt, call_token="", stop_strings=[unused]))["p_call"] == g["p_call"]
-        assert ref.ok(**generate(ref, prompt, call_token="<|tool_call_start|>", stop_strings=[unused]))["p_call"] == [None] * 6
+        blind = ref.ok(**generate(ref, prompt, call_token="<|tool_call_start|>", stop_strings=[unused]))
+        assert blind["p_call"] == [None] * 6 and blind["call_margin"] == [None] * 6
+        # The margin is positive at the steps where the call token is the one chosen, and at no other.
+        for token in {p for p in g["pieces"] if p != "<unk>"}:
+            m = ref.ok(**generate(ref, prompt, call_token=token, stop_strings=[unused]))
+            assert [x > 0 for x in m["call_margin"]] == [p == token for p in m["pieces"]], (token, m)
         assert ref.ok(**generate(ref, prompt, call_token="w3", stop_strings=[unused]))["p_call"] != g["p_call"]
+
+
+def test_describe_names_the_libraries_the_device_and_the_context_without_loading_the_model(tiny, tokenizer_only):
+    import torch, transformers
+    with Ref(tiny) as ref:
+        assert ref.ok(op="describe") == {"library": "transformers", "version": transformers.__version__,
+                                         "build": f"torch {torch.__version__}", "device": "cpu", "dtype": "float32", "n_ctx": 128}
+    # Nothing is loaded for a description: the script says on stderr when it loads the model.
+    ref = Ref(tiny, "--dtype", "float16")
+    assert ref.ok(op="describe")["dtype"] == "float16"
+    status, rest, err = ref.close()
+    assert (status, rest) == (0, b"") and "loading" not in err, err
+    # A reference with no model has no configuration to describe: an error, and not the case's.
+    with Ref(tokenizer_only) as ref:
+        ref.error(op="describe")
+
+
+def test_a_prompt_the_model_cannot_take_is_that_cases_failure_and_the_next_prompt_is_answered(tiny):
+    with Ref(tiny) as ref:
+        # 200 tokens into a model with 128 positions.
+        answer = ref.ask(**generate(ref, " ".join(["w1"] * 200)))
+        assert set(answer) == {"error", "case"} and answer["case"] is True and answer["error"], answer
+        assert len(ref.ok(**generate(ref, "user w1"))["pieces"]) >= 1
+        # What is wrong with the request or the settings is nobody's case.
+        assert set(ref.ask(**generate(ref, "user w1", stop_strings=["<|eot_id|>"]))) == {"error"}
 
 
 @needs_capri
@@ -258,6 +311,7 @@ def test_rows_match_cli_run_engine_over_engines_hf(tiny):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(tiny)
     engine = engines.HF(tiny, tok, "cpu", "float32")
+    logits = recorded_logits(engine)
     stops = (*cli.STOP_STRINGS, tok.eos_token)
     plain = cli.render(tok, None, Q, {})
     thinking = cli.render(tok, None, Q, {"suffix": " <think>"})
@@ -271,12 +325,16 @@ def test_rows_match_cli_run_engine_over_engines_hf(tiny):
                 for stop_strings in (stops, [unused], [free[0]], [*stops, free[len(free) // 2]], ["</think>", free[-1], None])]
         made = [ref.ok(**generate(ref, *run)) for run in runs]
     mine = py_rows((Q, prompt, g) for (prompt, *_), g in zip(runs, made))
-    for (prompt, max_new, call_token, stop_strings), m in zip(runs, mine):
+    for (prompt, max_new, call_token, stop_strings), m, g in zip(runs, mine, made):
         theirs = next(cli.run_engine(engine, [Q], {Q["id"]: prompt}, max_new, call_token, stop_strings))
         assert {**m, "seconds": 0} == {**theirs, "seconds": 0}, (prompt, max_new, call_token, stop_strings)
+        # call_margin, which Python has no row field for: the margin of the logits HF.generate just read.
+        call_id = engine.token_id(call_token) if call_token else engine.token_id("<tool_call>")
+        assert g["call_margin"] == margins(logits[-1], call_id), (prompt, max_new, call_token, stop_strings)
     # The runs reach both ends of each branch: stopped and cut off, with and without a probability.
     assert {g["stopped"] for g in made} == {True, False} and {m["truncated"] for m in mine} == {True, False}
     assert any(m["p_call"] is None for m in mine) and any(m["p_call"] is not None for m in mine)
+    assert any(x is not None and x > 0 for g in made for x in g["call_margin"]) and any(x is not None and x < 0 for g in made for x in g["call_margin"])
 
 
 def check(*args):

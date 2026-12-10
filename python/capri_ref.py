@@ -9,10 +9,26 @@ docs/engines.md. Everything else capri does is in Rust.
 One answer line on stdout for every line on stdin, blank lines included, so the two sides never
 lose step. Everything else this process or its libraries print goes to stderr.
 """
-import argparse, json, os, sys, time
+import argparse, json, math, os, sys, time
 
 # capri/parse.py's CALL_OPENERS: tried in this order when a request names no call token.
 CALL_OPENERS = ("<|tool_call_start|>", "<tool_call>", "<|tool_call>")
+
+
+class CaseFailed(Exception):
+    """The model was there and this prompt still got no reply. The next prompt may get one."""
+
+
+def margin(logits, call_id):
+    """One step's logits -> the call token's logit minus the largest other logit, as a Python float.
+
+    Each logit is read as it is (float32); the difference is taken in float64, as the engines
+    that step logits themselves take it. None when it is not a number.
+    """
+    rest = logits.clone()
+    rest[call_id] = float("-inf")
+    m = logits[call_id].item() - rest.max().item()
+    return m if math.isfinite(m) else None
 
 
 class Reference:
@@ -41,14 +57,28 @@ class Reference:
     def decode(self, ids):
         return self.tok.decode(ids, skip_special_tokens=False)
 
+    def resolve_device(self):
+        """`auto` as `HF.__init__` reads it."""
+        import torch
+        if self.device == "auto":
+            self.device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+        return self.device
+
+    def describe(self):
+        """What will answer the prompts, without loading it: torch is imported, the weights are not."""
+        import torch, transformers
+        from transformers import AutoConfig
+        n_ctx = getattr(AutoConfig.from_pretrained(self.repo), "max_position_embeddings", None)
+        return {"library": "transformers", "version": transformers.__version__, "build": f"torch {torch.__version__}",
+                "device": self.resolve_device(), "dtype": self.dtype,
+                "n_ctx": n_ctx if isinstance(n_ctx, int) and not isinstance(n_ctx, bool) and n_ctx > 0 else None}
+
     def load(self):
         """The model, on the first prompt: `info` and `render` never import torch."""
         if self.model is None:
             import torch
             from transformers import AutoModelForCausalLM
-            device = self.device
-            if device == "auto":
-                device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
+            device = self.resolve_device()
             print(f"capri_ref: loading {self.repo} as {self.dtype} on {device}", file=sys.stderr, flush=True)
             model = AutoModelForCausalLM.from_pretrained(self.repo, dtype=getattr(torch, self.dtype)).to(device).eval()
             self.torch, self.device, self.model = torch, device, model
@@ -59,11 +89,13 @@ class Reference:
 
         The probabilities are `HF.generate`'s: a float32 softmax over the vocabulary, not the
         float64 one the engines that step logits themselves use. A row built from this Generation
-        is then the row `cli.run_engine` builds, to the last bit of `p_call`.
+        is then the row `cli.run_engine` builds, to the last bit of `p_call`. `call_margin` is
+        new here: `margin` of the logits `HF.generate` takes its probabilities from.
 
         Where this parts from Python: with no stop string that is one token `HF.generate` dies on
-        a bare StopIteration; this says what is missing. And a probability that is not a number
-        is an error here, where Python would write `NaN` into the row, which is not JSON.
+        a bare StopIteration; this says what is missing. A probability that is not a number is an
+        error here, where Python would write `NaN` into the row, which is not JSON. And whatever
+        the model raises on this prompt is a CaseFailed: the run goes on, where Python's stops.
         """
         call_id = self.token_id(call_token) if call_token else next(
             (i for o in CALL_OPENERS if (i := self.token_id(o)) is not None), None)
@@ -73,17 +105,23 @@ class Reference:
         ids = self.tok(prompt, add_special_tokens=False).input_ids
         model, t = self.load(), self.torch
         t0 = time.time()
-        with t.no_grad():
-            g = model.generate(
-                t.tensor([ids], device=self.device), attention_mask=t.ones(1, len(ids), dtype=t.long, device=self.device),
-                max_new_tokens=max_new, do_sample=False, num_beams=1, repetition_penalty=1.0,
-                temperature=None, top_p=None, top_k=None, eos_token_id=sorted(stop_ids),
-                pad_token_id=next(iter(stop_ids)), output_logits=True, return_dict_in_generate=True)
-        out = g.sequences[0, len(ids):].tolist()
-        p = [t.softmax(l[0].float(), -1)[call_id].item() if call_id is not None else None for l in g.logits]
+        try:
+            with t.no_grad():
+                g = model.generate(
+                    t.tensor([ids], device=self.device), attention_mask=t.ones(1, len(ids), dtype=t.long, device=self.device),
+                    max_new_tokens=max_new, do_sample=False, num_beams=1, repetition_penalty=1.0,
+                    temperature=None, top_p=None, top_k=None, eos_token_id=sorted(stop_ids),
+                    pad_token_id=next(iter(stop_ids)), output_logits=True, return_dict_in_generate=True)
+            out = g.sequences[0, len(ids):].tolist()
+            p = [t.softmax(l[0].float(), -1)[call_id].item() if call_id is not None else None for l in g.logits]
+            margins = [margin(l[0].float(), call_id) if call_id is not None else None for l in g.logits]
+            if any(x is not None and not math.isfinite(x) for x in p):
+                raise ValueError("p(call) is not a number")
+        except Exception as e:
+            raise CaseFailed(f"{type(e).__name__}: {e}" if str(e) else type(e).__name__) from e
         seconds = time.time() - t0
         return {
-            "pieces": [self.decode([i]) for i in out], "p_call": p,
+            "pieces": [self.decode([i]) for i in out], "p_call": p, "call_margin": margins,
             "text": self.decode([i for i in out if i not in stop_ids]),
             "stopped": bool(out) and out[-1] in stop_ids, "prompt_tokens": len(ids), "seconds": seconds,
         }
@@ -103,6 +141,7 @@ _either = lambda a, b: lambda v: a(v) or b(v)
 # op -> its fields, each with the test a value must pass and what to call a value that fails it.
 OPS = {
     "info": {},
+    "describe": {},
     "render": {"messages": (_list_of(_is(dict)), "a list of messages"),
                "tools": (_either(_none, _list_of(_is(dict))), "a list of tools or null")},
     "generate": {"prompt": (_is(str), "a string"), "max_new": (_is(int), "an integer"),
@@ -136,6 +175,8 @@ def serve(ref, lines, out):
     for line in iter(lines.readline, b""):
         try:
             reply = json.dumps({"ok": answer(ref, line)}, allow_nan=False)
+        except CaseFailed as e:
+            reply = json.dumps({"error": str(e), "case": True})
         except Exception as e:
             message = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
             reply = json.dumps({"error": message})

@@ -1,9 +1,10 @@
 //! capri: does a quantised or exported model still decide to call its tools?
 use capri_core::model::{Case, Report, Row, Rows};
-use capri_core::run::{self, Settings};
+use capri_core::run::{self, Description, Settings};
 use capri_core::{grade, parse, report, suites};
 use capri_engines::python::{Python, Start};
 use capri_engines::cache::{Asked, Cache};
+use capri_engines::Engine;
 use clap::{Parser, Subcommand};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
@@ -211,22 +212,41 @@ fn read_prompts(path: &Path, questions: &[Case]) -> Result<HashMap<String, Strin
     }
 }
 
-/// One file's rows: the ones on disk that still hold, and the rest from llama.cpp, which is
-/// loaded only when a row is missing.
-#[cfg(feature = "gguf")]
-fn gguf_rows(file: &Path, mut cache: Cache, n_ctx: u32, settings: &Settings) -> Result<Rows, String> {
-    if !cache.complete() {
-        cache.fill(&mut capri_engines::gguf::Gguf::load(file)?.session(n_ctx, settings)?)?;
-    }
-    Ok(cache.into_rows())
+/// What a run asks every engine, before any engine is named.
+struct Asking<'a> {
+    out: &'a Path,
+    questions: &'a [Case],
+    prompts: &'a HashMap<String, String>,
+    max_tokens: usize,
+    call_token: Option<&'a str>,
 }
 
-#[cfg(not(feature = "gguf"))]
-fn gguf_rows(file: &Path, cache: Cache, _: u32, _: &Settings) -> Result<Rows, String> {
-    if !cache.complete() {
-        return Err(format!("{}: this capri was built without llama.cpp; build it with the `gguf` feature to run a .gguf", file.display()));
+impl Asking<'_> {
+    /// One engine's description and rows: the rows in `<out>/<name>.jsonl` whose key is today's
+    /// for this engine, and the rest from the engine, which loads its model only to answer one.
+    fn rows(&self, name: &str, engine: &mut dyn Engine) -> Result<(Description, Rows), String> {
+        let description = engine.describe().map_err(|e| format!("{name}: {e}"))?;
+        let keys: HashMap<String, String> =
+            self.prompts.iter().map(|(id, prompt)| (id.clone(), run::key(prompt, self.max_tokens, self.call_token, &description))).collect();
+        let asked = Asked { questions: self.questions, prompts: self.prompts, keys: &keys };
+        let mut cache = Cache::open(&self.out.join(format!("{name}.jsonl")), asked)?;
+        if !cache.complete() {
+            cache.fill(engine)?;
+        }
+        Ok((description, cache.into_rows()))
     }
-    Ok(cache.into_rows())
+}
+
+#[cfg(feature = "gguf")]
+fn gguf_rows(asking: &Asking, name: &str, file: &Path, n_ctx: u32, settings: &Settings) -> Result<(Description, Rows), String> {
+    asking.rows(name, &mut capri_engines::gguf::Gguf::new(file).session(n_ctx, settings))
+}
+
+/// Without llama.cpp nothing can say which engine a file's rows on disk came from, so they are
+/// not reused either: `capri report --rows` grades them.
+#[cfg(not(feature = "gguf"))]
+fn gguf_rows(_: &Asking, _: &str, file: &Path, _: u32, _: &Settings) -> Result<(Description, Rows), String> {
+    Err(format!("{}: this capri was built without llama.cpp; build it with the `gguf` feature to run a .gguf", file.display()))
 }
 
 /// Port of `capri.cli.main`, without the flags that drive a phone.
@@ -236,6 +256,10 @@ fn gguf_rows(file: &Path, cache: Cache, _: u32, _: &Settings) -> Result<Rows, St
 /// alone, as nothing knows the reference tokenizer's end-of-sequence token; two `--file`s with one
 /// file name are refused, where Python gives the second the first one's cached rows; and the
 /// `--phone` files are read before the engines run, so a bad one stops the run before the hours.
+/// And beyond Python: a case an engine could not answer is a row with `error` and the run goes on,
+/// where Python stops; each engine's description is in every key and in `settings.engines`; and
+/// a build without llama.cpp refuses `--file` even when its rows are on disk, as it cannot say
+/// which engine they came from.
 fn run_run(a: RunArgs) -> Result<(), String> {
     let mut names: Vec<String> = Vec::new();
     for file in &a.file {
@@ -290,22 +314,21 @@ fn run_run(a: RunArgs) -> Result<(), String> {
     };
     let eos_token = info.and_then(|i| i.eos_token);
     let settings = Settings { max_new: a.max_tokens, call_token: call_token.clone(), stop_strings: run::STOP_STRINGS.iter().map(|s| s.to_string()).chain(eos_token).collect() };
-    let keys: HashMap<String, String> = prompts.iter().map(|(id, prompt)| (id.clone(), run::key(prompt, a.max_tokens, call_token.as_deref(), &a.dtype))).collect();
 
-    let asked = Asked { questions: &questions, prompts: &prompts, keys: &keys };
-    let cache = |name: &str| Cache::open(&a.out.join(format!("{name}.jsonl")), asked);
+    let asking = Asking { out: &a.out, questions: &questions, prompts: &prompts, max_tokens: a.max_tokens, call_token: call_token.as_deref() };
     let mut results: IndexMap<String, Rows> = IndexMap::new();
+    let mut engines = serde_json::Map::new();
+    let mut ran = |name: &str, (description, rows): (Description, Rows)| {
+        engines.insert(name.to_string(), json!(description));
+        results.insert(name.to_string(), rows);
+    };
     if let (false, Some(python)) = (a.no_reference_run, python.as_mut()) {
-        let mut cache = cache("reference")?;
-        if !cache.complete() {
-            cache.fill(&mut python.reference(&settings))?;
-        }
-        results.insert("reference".into(), cache.into_rows());
+        ran("reference", asking.rows("reference", &mut python.reference(&settings))?);
     }
     // The reference model leaves memory before a file is loaded.
     drop(python);
     for (file, name) in a.file.iter().zip(&names) {
-        results.insert(name.clone(), gguf_rows(file, cache(name)?, a.n_ctx, &settings)?);
+        ran(name, gguf_rows(&asking, name, file, a.n_ctx, &settings)?);
     }
     results.extend(phones);
 
@@ -319,6 +342,8 @@ fn run_run(a: RunArgs) -> Result<(), String> {
         ("call_token".to_string(), json!(call_token)),
         ("limit".to_string(), json!(a.cases.limit)),
         ("decoding".to_string(), json!("greedy")),
+        // What ran each engine's rows. Rows read from a --phone file have no entry: nothing here ran them.
+        ("engines".to_string(), Value::Object(engines)),
     ]);
     write_report(&a.out, &built)
 }
