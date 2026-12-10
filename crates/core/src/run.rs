@@ -70,6 +70,9 @@ pub fn row(q: &Case, prompt: &str, g: &Generation) -> Row {
         // `round(seconds, 2)`: the nearest decimal to the exact value, ties to even.
         seconds: format!("{:.2}", g.seconds).parse().unwrap_or(g.seconds),
         reply,
+        margin: None,
+        decision_piece: None,
+        error: None,
         extra,
     }
 }

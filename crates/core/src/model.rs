@@ -135,6 +135,15 @@ pub struct Row {
     pub truncated: Option<bool>,
     pub prompt_tokens: u64,
     pub seconds: f64,
+    /// At the decision step, the call token's logit minus the largest other logit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<f64>,
+    /// The token chosen at the decision step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_piece: Option<String>,
+    /// Why the engine could not answer this case. Such a row is left out of every rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

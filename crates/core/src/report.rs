@@ -237,7 +237,11 @@ pub fn phone_rows(path: &Path, questions: &[Case]) -> Result<Rows, String> {
         let mut extra = Map::new();
         extra.insert("raw".into(), json!(text));
         extra.insert("new_tokens".into(), number("new_tokens"));
-        extra.insert("error".into(), r.get("error").cloned().unwrap_or(Value::Null));
+        // The phone runner writes why a case failed; a row without a failure keeps the null it wrote.
+        let error = r.get("error").and_then(Value::as_str).map(str::to_string);
+        if error.is_none() {
+            extra.insert("error".into(), Value::Null);
+        }
         let row = Row {
             id: q.id.clone(),
             started: parse::started(&reply) || !calls.is_empty(),
@@ -247,6 +251,9 @@ pub fn phone_rows(path: &Path, questions: &[Case]) -> Result<Rows, String> {
             truncated: Some(r.get("stop") == Some(&json!("MAX_TOKENS"))),
             prompt_tokens: number("prompt_tokens").as_u64().ok_or_else(|| wrong("prompt_tokens must be a whole number"))?,
             seconds: number("seconds").as_f64().ok_or_else(|| wrong("seconds must be a number"))?,
+            margin: None,
+            decision_piece: None,
+            error,
             extra,
         };
         rows.insert(q.id.clone(), row);

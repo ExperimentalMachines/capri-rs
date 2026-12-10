@@ -28,6 +28,17 @@ def same(a, b):
     return type(a) is type(b) and a == b
 
 
+# Answers to which this build adds keys the Python capri does not have (docs/additions.md).
+ADDS_KEYS = {"grade_row", "row"}
+
+
+def shared(fn, python, rust):
+    """Rust's answer cut down to the keys Python's has, for the functions that add keys."""
+    if fn in ADDS_KEYS and isinstance(python, dict) and isinstance(rust, dict):
+        return {k: v for k, v in rust.items() if k in python}
+    return rust
+
+
 def where(a, b, path="$"):
     """The first place two values differ."""
     if isinstance(a, dict) and isinstance(b, dict):
@@ -57,7 +68,7 @@ def cmd_eval(path, show=15):
         p, r = json.loads(p), json.loads(r)
         if "error" in p:
             kind = "python_raised"  # nothing to match: Python has no answer for this input
-        elif "ok" in r and same(p["ok"], r["ok"]):
+        elif "ok" in r and same(p["ok"], shared(fn, p["ok"], r["ok"])):
             kind = "same"
         else:
             kind = "differ"
